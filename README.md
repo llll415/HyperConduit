@@ -38,7 +38,7 @@
 
 ### 安装
 
-客户端和服务端都需要 **Minecraft 1.21.1 + NeoForge** 和 **Java 21**。把同一版本的 `hyperconduit-neoforge-1.0.0.jar` 放进各自的 `mods/` 目录。
+客户端和服务端都需要 **Minecraft 1.21.1 + NeoForge** 和 **Java 21**。把同一版本的 `hyperconduit-neoforge-<版本>.jar` 放进各自的 `mods/` 目录。
 
 ### 启用
 
@@ -127,6 +127,7 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
 
 ```json
 {
+  "modVersion": "1.2.0",
   "enabled": false,
   "upMbps": 0,
   "downMbps": 0,
@@ -147,6 +148,7 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
 
 | 字段 | 含义 |
 | --- | --- |
+| `modVersion` | 最后写入配置的 HyperConduit 版本，由 Mod 自动填写。 |
 | `enabled` | 是否启用 HyperConduit。 |
 | `upMbps` / `downMbps` | 带宽声明或限制，见上文。 |
 | `congestion` | 不使用 Brutal 时的拥塞控制：`bbr` 或 `reno`。 |
@@ -172,6 +174,10 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
 | `brotli`（实验性） | `q0`–`q11` | `q5` |
 | `kanzi`（实验性） | `l0`–`l9`。`l0` 不压缩；`l8`、`l9` 的内存分配开销较高。 | `l3` |
 
+启用隧道压缩时，上行和下行均使用主机的设置。客户端不支持主机所选算法或预设时，隧道连接会被拒绝。服务器列表的 HC 探测显示主机声明的算法和预设；旧端没有提供压缩信息时显示「未声明」。实际使用的算法和预设以连接后的状态为准。
+
+Mod 启动时，无版本号或旧版本的有效配置会保留原有设置，并用当前版本重新保存。内容无效的配置会用默认配置覆盖，并在日志中提示。由更新版本写入的配置会报错并保留原文件。
+
 ## 口令与身份信任
 
 ### 访问口令
@@ -192,8 +198,12 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
 客户端按 `F3`，或执行 `/hyperconduit status`：
 
 ```text
-[HyperConduit] [隧道已连接]
-[传输] 本地发送 BRUTAL（目标 10.00 Mbps） | QUIC RTT 15.1 ms | 发送 0.02 Mbps | 接收 1.52 Mbps
+[HyperConduit] 隧道已连接
+传输：上行 0.02 Mbps | 下行 1.52 Mbps | 发送 BBR
+延迟：QUIC RTT 15 ms | P95 25 ms
+隧道压缩：Zstd（快速）
+压缩率：上行 127.1% | 下行 18.1%
+编解码 P95：本端压缩 0.42 ms | 本端解压 0.08 ms
 ```
 
 未使用隧道时显示 `[未使用隧道]` 或 `[已禁用]`。
@@ -203,22 +213,28 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
 ```text
 /hyperconduit status
 /hyperconduit watch
+/hyperconduit watch <玩家>
 /hyperconduit watch stop
 ```
 
-`watch` 约每秒输出一次：
+服务端状态示例：
 
 ```text
-[HyperConduit] 服务端配置 | 已启用 | 允许协商 Brutal | 原版TCP禁止
-[HyperConduit] [PlayerName] 隧道 源 203.0.113.5 | 本地发送 BBR | QUIC RTT 14.1 ms | 发送 0.05 Mbps | 接收 0.02 Mbps
-[HyperConduit] 总计 | 隧道 1 | 原版TCP 0 | 本地 0
+[HyperConduit] 服务端
+策略：已启用 | Brutal 禁用 | 原版 TCP 允许 | 隧道压缩：Zstd（快速）
+连接：隧道 1 | 原版 TCP 0
+[PlayerName] 隧道 Zstd（快速） | 源 203.0.113.5
+  传输：上行 0.02 Mbps | 下行 1.52 Mbps | 发送 BBR
+  延迟：QUIC RTT 15 ms | P95 25 ms
+  压缩率：上行 127.1% | 下行 18.1%
+  编解码 P95：本端压缩 0.42 ms（128 样本） | 本端解压 0.08 ms（32 样本）
 ```
 
-- 控制器名称（`BBR` / `RENO` / `BRUTAL`）是**本端实际使用的发送控制器**。
-- RTT 和速率来自本端的 QUIC 统计。速率包含重传和协议开销，不含外层 UDP/IP 报头。
-- `编解码 P95` 是本端隧道程序的编码/解码耗时，只统计算法本身，不含流 IO、帧头和协商开销；`本端压缩` 对应发送方向，`本端解压` 对应接收方向。P95 取最近窗口样本的第 95 百分位，样本不足或旧版隧道程序未上报时显示“采样中”。关闭压缩时不显示该项；命令输出附带保留的样本数，F3 为节省高度不显示样本数。
-- 第一行来自隧道程序的实际运行配置，不是磁盘中尚未应用的设置。
-- 总计行的"本地"是指单人世界或局域网房主自身的内存连接（MemoryConnection），不经过网络。单人世界的 `F3` 显示的是内置服务端的状态。
+- `watch` 约每秒输出一次。指定玩家时只输出该玩家的状态，使用 `watch stop` 停止。局域网房主执行 `status` 时显示主机状态；策略取自实际运行配置，连接数只统计远程玩家。
+- 上行是玩家到主机，下行是主机到玩家。控制器名称是本端实际使用的发送控制器。传输速率来自 QUIC 连接统计，包含协议开销和重传，不含外层 UDP/IP 报头。
+- `QUIC RTT` 是平滑往返时间。`P95` 按最近 60 秒内定期观察到的最新 RTT 变化计算，连续未变化的值不重复计入。样本不足时显示“采样中”。
+- 压缩率是分帧后字节数除以压缩前字节数，包含压缩帧头。低于 100% 表示节省，高于 100% 表示增加。
+- `编解码 P95` 只计本端编解码耗时，不含网络读写。发送和接收各保留最近 128 次样本；各满 8 次才显示对应的 P95。原始块不计入解压耗时；尝试压缩后回退的块仍计入压缩耗时。命令输出附带样本数。
 
 ### 隧道程序管理
 
@@ -233,9 +249,9 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
 /hyperconduit tunnel proxyprotocol on|off
 ```
 
-`status` 显示进程状态、PID、运行时间、工作集内存、CPU 和实际生效的 Proxy Protocol v2 开关。CPU 按全部可用逻辑处理器占满为 100% 统计；无法获取的指标显示“不可用”。
+`status` 显示进程状态、PID、运行时间、工作集内存、CPU 和实际生效的 Proxy Protocol v2 开关。启用压缩时还显示算法、预设和最小压缩块大小。CPU 按全部可用逻辑处理器占满为 100% 统计；无法获取的指标显示“不可用”。
 
-配置命令支持 `upMbps`、`downMbps`、`congestion`、`disableBrutal`、`serverToken`、`connectTimeoutMs`、`maxConnections`、`proxyProtocolV2` 和 `proxyProtocolTrustedSources`。可信来源用逗号分隔的 IP/CIDR 设置；口令和可信来源可使用 `clear` 清空，但接收支持开启时不能清空可信来源。口令查询不显示明文，但输入命令仍可能被服务端或插件记录。
+配置命令支持 `upMbps`、`downMbps`、`congestion`、`disableBrutal`、`compressionAlgorithm`、`compressionPreset`、`compressionMinBytes`、`serverToken`、`connectTimeoutMs`、`maxConnections`、`proxyProtocolV2` 和 `proxyProtocolTrustedSources`。可信来源用逗号分隔的 IP/CIDR 设置；口令和可信来源可使用 `clear` 清空，但接收支持开启时不能清空可信来源。口令查询不显示明文，但输入命令仍可能被服务端或插件记录。
 
 修改只保存，不自动重启。`restart` 从磁盘读取并校验新配置后重启隧道程序，会断开所有 HyperConduit 玩家，原版 TCP 连接不受影响；未运行时只提示，不启动。`disableVanillaTcp` 等 Java 监听设置仍需重启 Minecraft 服务端。
 
@@ -249,7 +265,7 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
 
 Proxy Protocol v2 本身不提供身份认证，应配合回环/私网绑定和防火墙限制转发来源。首包丢失、地址映射失效或隧道程序重启后，需要 FRP 重新建立转发会话并发送带头首包。异常数据仅写入限频日志，包含实际来源、可解析的未验证声明地址及拒绝原因，不发送到聊天。
 
-以上新增能力尚未运行构建、自动化测试或真实 FRP 联调，不能视为已通过下方历史测试记录。
+Proxy Protocol v2 已覆盖自动化测试。FRP 0.72 的 QUIC 转发实测验证了服务器状态探测和原始来源地址传递，未覆盖完整登录和性能对照。
 
 ## 已知限制
 
@@ -301,6 +317,13 @@ HTTP/3 只用于鉴权和能力查询。游戏字节流使用 HY2 的 TCP 请求
 - **生命周期与私有配置**：子进程通过标准输入接收控制指令，父 JVM 退出导致标准输入 EOF 时子进程自行退出。每次启动的私有配置位于 `config/hyperconduit/launch/`，只对当前用户可访问（POSIX `0600` / Windows 专属 ACL）；正常关闭时由 Java 删除，父进程被强杀时可能残留当次文件，但不会被后续启动复用。
 - **程序提取**：隧道程序按平台打包在 jar 中，启动前提取到 `config/hyperconduit/bin/`，按清单校验 SHA-256 后才执行。
 
+### 隧道压缩
+
+- **压缩协商**：加密连接内的 HTTP/3 认证请求携带客户端支持的算法和预设，主机在认证成功后返回本次设置。TCP 代理流在连接后端前确认算法和预设。主机关闭压缩时沿用原有字节流；客户端不支持主机要求的压缩时，连接会被拒绝。
+- **压缩分帧**：每条 QUIC 代理流双向独立处理，每块最多 64 KiB，不为凑块等待。低于阈值、跳过压缩或压完没有变小的块按原始块发送，仍有分帧开销。接收端校验帧类型、载荷长度和解压后的长度。这里的块是 Go 隧道读取的字节块，不对应单个 Minecraft 包。
+- **原版 Zlib**：压缩协商成功后，Go 通过私有桥接前言 `HCMETA01` 把该流的压缩信息交给 NeoForge。Java 验证前言后，仅对该连接跳过登录阶段的 `Set Compression`，不发送启用包，也不安装 Zlib 编解码器。普通 TCP 和未协商压缩的隧道仍使用原版设置。
+- **加密与构建**：隧道压缩在 QUIC 加密前执行。如果 Minecraft 自身已加密，Go 隧道看到的仍是 Minecraft 密文，通常难以继续压缩。编解码由 Go 隧道程序执行，随五平台无 CGO 构建分发。
+
 ## 2. Hysteria 2 core 的裁剪
 
 `sidecar/hy2-core` 基于官方 Hysteria 2 `core/` 定制，保留标准 QUIC、HTTP/3 鉴权和原生拥塞控制，并收紧了非 Minecraft 场景：
@@ -336,7 +359,7 @@ paceRate = ───────────
 
 ## 4. 能力发现与连接前检查
 
-服务器的能力声明（协议版本 `2`）固定为五个字段：
+服务器的基础能力声明（协议版本 `2`）有五个字段：
 
 ```json
 {
@@ -351,6 +374,7 @@ paceRate = ───────────
 - **来源一**：`StatusPacketMixin` 把当前存活监听器的声明加入原版状态 JSON 顶层的 `hyperconduit` 字段。声明由 `CapabilityListenerRegistry` 按实际存活的对外 TCP 与子进程汇总，不读取尚未应用的新配置。
 - **来源二**：列表探测没有拿到有效声明时，客户端用复用的 `hyperconduit-tunnel probe` 进程，通过 HTTP/3 向 `https://hyperconduit/capability` 发起只读 GET。查询会建立 QUIC/TLS 连接，每条连接最多查询一次，不做口令鉴权，也不向后端服务发起连接。
 - **连接前检查（`TransportDiscovery`）**：总截止 6 秒。先通过 TCP 查询原版状态（连接、读取超时各 1.2 秒）；拿到有效声明就判断是否需要询问，拿到状态但没有声明则按当前设置连接；只有 TCP 状态查询失败时，才再尝试 UDP 的 `probe`。
+- **压缩扩展**：原版状态将压缩信息放在独立的顶层 `hyperconduitCompression` 字段。HTTP/3 探测只有在客户端明确请求压缩信息时才附带该信息，因此旧端仍能读取基础声明。
 - 这些查询**不发送口令、不写入信任记录，也不对照已保存的公钥**，结果只用于显示和询问。真正的隧道连接另行执行身份与口令验证。
 
 ## 5. 身份与 TOFU
@@ -395,7 +419,7 @@ jar 默认包含以下五个平台的无 CGO 程序（`io/hyperconduit/sidecar/b
 Windows 请使用 `gradlew.bat`。产物：
 
 ```text
-neoforge/build/libs/hyperconduit-neoforge-1.0.0.jar
+neoforge/build/libs/hyperconduit-neoforge-<版本>.jar
 ```
 
 ## 参考项目与许可
@@ -406,7 +430,9 @@ HyperConduit 基于下列开源项目构建或衍生（致谢只说明代码来�
   - `sidecar/hy2-core/` 派生自官方仓库固定提交 [`fb25dc852ebbc70658e67889f411887a82b7c281`](https://github.com/HyNetwork/hysteria/commit/fb25dc852ebbc70658e67889f411887a82b7c281) 的 `core/` 目录，使用了其 QUIC/HTTP3 鉴权、带宽协商、Brutal/BBR/Reno 拥塞控制与 Pacer 实现。
 - **[`apernet/quic-go`](https://github.com/apernet/quic-go)** 及上游 **[`quic-go/quic-go`](https://github.com/quic-go/quic-go)**（MIT License）
   - 提供 QUIC 传输、多路复用流、HTTP/3 与拥塞控制接口。
-- **[Go 标准库与 `golang.org/x/*`](https://go.dev/)**（BSD-3-Clause License），以及传递依赖 **[`quic-go/qpack`](https://github.com/quic-go/qpack)**、**[`refraction-networking/utls`](https://github.com/refraction-networking/utls)**（由 `apernet/quic-go` 的 TLS 握手引入）、**[`klauspost/compress`](https://github.com/klauspost/compress)**、**[`andybalholm/brotli`](https://github.com/andybalholm/brotli)**。
+- **[Go 标准库与 `golang.org/x/*`](https://go.dev/)**（BSD-3-Clause License），以及传递依赖 **[`quic-go/qpack`](https://github.com/quic-go/qpack)**、**[`refraction-networking/utls`](https://github.com/refraction-networking/utls)**（由 `apernet/quic-go` 的 TLS 握手引入）、**[`andybalholm/brotli`](https://github.com/andybalholm/brotli)**。
 - **[NeoForge](https://neoforged.net/)**、**[ModDevGradle](https://github.com/neoforged/ModDevGradle)**、**[SpongePowered Mixin](https://github.com/SpongePowered/Mixin)**、**[ParchmentMC](https://parchmentmc.org/)**、**[Netty](https://netty.io/)**、**[Google Gson](https://github.com/google/gson)**，以及测试工具 **[JUnit 5](https://junit.org/junit5/)**、**[OW2 ASM](https://asm.ow2.io/)**、**[`stretchr/testify`](https://github.com/stretchr/testify)**、**[`uber-go/goleak`](https://github.com/uber-go/goleak)**。
+- **[`klauspost/compress`](https://github.com/klauspost/compress)**（BSD-3-Clause）提供 Zstd 和 S2 编解码。
+- **[`pierrec/lz4/v4`](https://github.com/pierrec/lz4)**（BSD-3-Clause）、**[`ulikunitz/xz`](https://github.com/ulikunitz/xz)**（BSD-3-Clause）、**[`molecule-man/go-brrr`](https://github.com/molecule-man/go-brrr)**（MIT）、**[`flanglet/kanzi-go/v2`](https://github.com/flanglet/kanzi-go)**（Apache-2.0）分别提供 LZ4、LZMA2、Brotli 和 Kanzi 编解码。
 
 本项目以 **MIT** 许可证发布，全文见仓库根目录的 `LICENSE`。内置的 Hysteria 2 core、`apernet/quic-go` 等上游源码与第三方依赖各自遵循其原有许可证，原文随包保存在 jar 内的 `META-INF/hyperconduit-sidecar/`。
