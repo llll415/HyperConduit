@@ -1,6 +1,8 @@
-# 隧道程序第三方许可
+# 隧道程序第三方软件许可声明
 
 运行依赖用于五个平台的隧道程序；仅用于测试的依赖单独标注。对应版本的许可证和附加许可文件见下表。
+
+在 `sidecar/` 下可用 `go list -deps ./cmd/hyperconduit-tunnel` 核对目标平台的运行依赖。
 
 | 模块 | 版本 | 许可标识 | 许可文件 | 当前构建范围 |
 | github.com/andybalholm/brotli | v1.1.0 | MIT | [LICENSE](licenses/github.com/andybalholm/brotli@v1.1.0/LICENSE) | 运行（5 平台）+ core 测试 |
