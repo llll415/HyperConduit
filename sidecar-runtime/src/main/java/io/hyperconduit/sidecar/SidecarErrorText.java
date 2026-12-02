@@ -36,6 +36,9 @@ public final class SidecarErrorText {
             case "launch_failed" -> PREFIX + "隧道程序启动失败。\n原因：无法启动隧道进程，请检查系统权限或安全软件。";
             case "config" -> PREFIX + "隧道配置无效，请检查设置。";
             case "tls" -> PREFIX + "安全连接建立失败。";
+            case "compression_unsupported", "compression_upgrade_required" ->
+                    PREFIX + "服务器启用了隧道压缩（Zstd/LZ4/S2/LZMA2/Brotli/Kanzi），但当前客户端不支持；"
+                            + "请升级 HyperConduit 后重试。";
             case "storage" -> PREFIX + "无法访问本地存储，请检查磁盘权限。";
             case "target" -> PREFIX + "无法连接目标服务器。";
             case "address_unresolved" -> PREFIX + "无法解析服务器地址，请检查地址是否正确。";
@@ -46,7 +49,9 @@ public final class SidecarErrorText {
             case "unexpected_exit", "exited_before_ready" -> PREFIX + "隧道进程意外退出，请查看日志。";
             case "interrupted" -> PREFIX + "操作被中断。";
             case "output_unavailable" -> PREFIX + "无法读取隧道进程输出。";
-            case "protocol_version", "protocol_invalid", "protocol_mode", "protocol_fingerprint",
+            case "protocol_version" ->
+                    PREFIX + "隧道通信协议不兼容，请更新 HyperConduit 后重试。";
+            case "protocol_invalid", "protocol_mode", "protocol_fingerprint",
                     "protocol_duplicate_ready", "protocol_event", "protocol_state",
                     "protocol_capability", "protocol_line_too_long" ->
                     PREFIX + "隧道通信协议异常，连接已中止。";

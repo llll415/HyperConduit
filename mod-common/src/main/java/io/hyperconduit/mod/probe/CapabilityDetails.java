@@ -3,6 +3,7 @@ package io.hyperconduit.mod.probe;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
+import io.hyperconduit.sidecar.CompressionDetails;
 
 import java.util.Objects;
 
@@ -15,9 +16,13 @@ import java.util.Objects;
  * {@code {protocol:2, enabled:bool, tcpAllowed:bool, disableBrutal:bool, tokenRequired:bool}}.
  * A valid declaration is itself the evidence that HyperConduit is installed and supports
  * discovery; no separate installed flag exists.
+ *
+ * <p>Compression is advisory and deliberately NOT part of this five-field object: older readers
+ * reject any extra key and would lose the whole policy. The status writer carries it in a sibling
+ * top-level field instead, and {@link CapabilityDetails#compression()} stays a local detail.
  */
 public record CapabilityDetails(Capability state, Boolean tcpAllowed, Boolean disableBrutal,
-                                Boolean tokenRequired) {
+                                Boolean tokenRequired, CompressionDetails compression) {
 
     public static final CapabilityDetails CHECKING =
             new CapabilityDetails(Capability.CHECKING, null, null, null);
@@ -28,8 +33,20 @@ public record CapabilityDetails(Capability state, Boolean tcpAllowed, Boolean di
     public static final CapabilityDetails INCOMPATIBLE =
             new CapabilityDetails(Capability.INCOMPATIBLE, null, null, null);
 
+    /** Keeps the legacy four-field policy construction source-compatible. */
+    public CapabilityDetails(Capability state, Boolean tcpAllowed, Boolean disableBrutal,
+                             Boolean tokenRequired) {
+        this(state, tcpAllowed, disableBrutal, tokenRequired, null);
+    }
+
     public CapabilityDetails {
         Objects.requireNonNull(state, "state");
+    }
+
+    /** Returns a copy carrying the optional compression declaration. */
+    public CapabilityDetails withCompression(CompressionDetails value) {
+        return value == null ? this
+                : new CapabilityDetails(state, tcpAllowed, disableBrutal, tokenRequired, value);
     }
 
     /** State-only view kept for the legacy enum-based API. */
@@ -66,12 +83,24 @@ public record CapabilityDetails(Capability state, Boolean tcpAllowed, Boolean di
 
     public static CapabilityDetails declaration(boolean enabled, boolean tcpAllowed,
                                                 boolean disableBrutal, boolean tokenRequired) {
+        return declaration(enabled, tcpAllowed, disableBrutal, tokenRequired, null);
+    }
+
+    public static CapabilityDetails declaration(boolean enabled, boolean tcpAllowed,
+                                                boolean disableBrutal, boolean tokenRequired,
+                                                CompressionDetails compression) {
         return new CapabilityDetails(enabled ? Capability.ENABLED : Capability.DISABLED,
-                tcpAllowed, disableBrutal, tokenRequired);
+                tcpAllowed, disableBrutal, tokenRequired, compression);
     }
 
     public static CapabilityDetails fromProbe(String state, Boolean tcpAllowed,
                                               Boolean disableBrutal, Boolean tokenRequired) {
+        return fromProbe(state, tcpAllowed, disableBrutal, tokenRequired, null);
+    }
+
+    public static CapabilityDetails fromProbe(String state, Boolean tcpAllowed,
+                                              Boolean disableBrutal, Boolean tokenRequired,
+                                              CompressionDetails compression) {
         Capability capability = Capability.fromProbe(state);
         if (capability == Capability.ENABLED || capability == Capability.DISABLED) {
             if (tcpAllowed == null || disableBrutal == null || tokenRequired == null) {
@@ -79,7 +108,8 @@ public record CapabilityDetails(Capability state, Boolean tcpAllowed, Boolean di
                         ? new CapabilityDetails(Capability.ENABLED, null, null, null)
                         : new CapabilityDetails(Capability.DISABLED, null, null, null);
             }
-            return new CapabilityDetails(capability, tcpAllowed, disableBrutal, tokenRequired);
+            return new CapabilityDetails(capability, tcpAllowed, disableBrutal, tokenRequired,
+                    compression);
         }
         return of(capability);
     }
@@ -96,6 +126,8 @@ public record CapabilityDetails(Capability state, Boolean tcpAllowed, Boolean di
         Integer protocol = integer(json.get("protocol"));
         if (protocol == null || protocol < 1 || protocol > 999_999_999) return UNKNOWN;
         if (protocol != Capability.PROTOCOL) return INCOMPATIBLE;
+        // The declaration itself stays the original exact five-field object. Compression is
+        // carried by a sibling field in the status JSON, never by adding keys here.
         if (json.size() != 5) return UNKNOWN;
         Boolean enabled = bool(json.get("enabled"));
         Boolean tcpAllowed = bool(json.get("tcpAllowed"));
@@ -118,6 +150,8 @@ public record CapabilityDetails(Capability state, Boolean tcpAllowed, Boolean di
         json.addProperty("tcpAllowed", tcpAllowed);
         json.addProperty("disableBrutal", disableBrutal);
         json.addProperty("tokenRequired", tokenRequired);
+        // Compression is intentionally not added here: this object is the strict five-field
+        // declaration older readers depend on. StatusAugmentation writes it as a sibling.
         return json;
     }
 

@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -31,6 +32,7 @@ class StatusAugmentationTest {
         assertEquals(Boolean.FALSE, enabled.tcpAllowed());
         assertEquals(Boolean.TRUE, enabled.disableBrutal());
         assertEquals(Boolean.TRUE, enabled.tokenRequired());
+        assertNull(enabled.compression(), "an old declaration without compression is still complete");
 
         CapabilityDetails disabled = StatusAugmentation.readDetails(DISABLED_JSON);
         assertEquals(Capability.DISABLED, disabled.state());
@@ -122,6 +124,22 @@ class StatusAugmentationTest {
         assertSame(original, StatusAugmentation.decorate(original, CapabilityDetails.of(Capability.ENABLED)),
                 "an incomplete policy must not be advertised");
         assertNull(StatusAugmentation.decorate((JsonElement) null, enabled));
+
+        CapabilityDetails compressed = CapabilityDetails.declaration(true, true, false, true,
+                io.hyperconduit.sidecar.CompressionDetails.of("zstd", "fast"));
+        JsonElement decoratedCompression = StatusAugmentation.decorate(original, compressed);
+        assertEquals(5, decoratedCompression.getAsJsonObject()
+                .getAsJsonObject("hyperconduit").size(),
+                "the declaration must stay the original five fields");
+        JsonElement sibling = decoratedCompression.getAsJsonObject()
+                .getAsJsonObject(CapabilityJson.COMPRESSION_KEY);
+        assertNotNull(sibling, "compression must be a sibling top-level field");
+        assertEquals("zstd", sibling.getAsJsonObject().get("algorithm").getAsString());
+        assertEquals("fast", sibling.getAsJsonObject().get("preset").getAsString());
+        CapabilityDetails readCompression = StatusAugmentation.readDetails(
+                decoratedCompression.toString());
+        assertEquals("zstd", readCompression.compression().algorithm());
+        assertEquals("fast", readCompression.compression().preset());
     }
 
     @Test

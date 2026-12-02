@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/llll415/HyperConduit/sidecar/internal/compress"
 	"github.com/llll415/HyperConduit/sidecar/internal/privatefile"
 )
 
@@ -60,6 +61,26 @@ type Config struct {
 	UpMbps           uint64 `json:"upMbps"`
 	DownMbps         uint64 `json:"downMbps"`
 	DisableBrutal    bool   `json:"disableBrutal"`
+	// CompressionAlgorithm and CompressionPreset select the per-stream
+	// compression layer. They are host-only: in client mode the fields are
+	// accepted but ignored, because the host decides and the client only
+	// declares support. "none" keeps the legacy byte stream. zstd supports
+	// fast/balanced/better/best; lz4 supports fast and hc1..hc9; s2 supports
+	// fast/better/best; lzma2 supports fast (HashTable4) and better
+	// (BinaryTree); brotli supports every real encoder quality q0..q11; kanzi
+	// supports the ten CLI levels l0..l9 and defaults to l3.
+	CompressionAlgorithm string `json:"compressionAlgorithm"`
+	CompressionPreset    string `json:"compressionPreset"`
+	// CompressionMinBytes is the host-only block threshold. Blocks smaller than
+	// this value are sent raw; 0 disables the size check. It is validated to
+	// [0, compress.MaxBlock] and defaults to compress.DefaultMinBytes when the
+	// key is absent. In client mode it is accepted but ignored: the host
+	// decision from the authenticated handshake is authoritative.
+	CompressionMinBytes int `json:"compressionMinBytes"`
+	// CompressionMinBytesSet distinguishes an explicit zero from an omitted
+	// field when a Config is constructed directly instead of loaded from JSON.
+	// Load sets it from key presence; JSON never carries this helper field.
+	CompressionMinBytesSet bool `json:"-"`
 	// TCPAllowed is a server-only snapshot of whether the public Minecraft TCP
 	// listener is alive. The sidecar itself has no public TCP listener, so an
 	// independent CLI defaults this to false.
@@ -126,6 +147,7 @@ func Load(path, mode string) (Config, error) {
 	_, cfg.tcpAllowedPresent = present["tcpAllowed"]
 	_, cfg.proxyProtocolV2Present = present["proxyProtocolV2"]
 	_, cfg.proxyProtocolTrustedSourcesPresent = present["proxyProtocolTrustedSources"]
+	_, cfg.CompressionMinBytesSet = present["compressionMinBytes"]
 
 	return cfg.Normalize(mode)
 }
@@ -294,6 +316,18 @@ func (c Config) withDefaults() Config {
 	if c.Congestion == "" {
 		c.Congestion = defaultCongestion
 	}
+	if c.CompressionAlgorithm == "" {
+		c.CompressionAlgorithm = compress.AlgorithmNone
+	}
+	if compress.IsCompressed(c.CompressionAlgorithm) && c.CompressionPreset == "" {
+		c.CompressionPreset = compress.DefaultPreset(c.CompressionAlgorithm)
+	}
+	if !compress.IsCompressed(c.CompressionAlgorithm) {
+		c.CompressionPreset = ""
+	}
+	if !c.CompressionMinBytesSet && c.CompressionMinBytes == 0 {
+		c.CompressionMinBytes = compress.DefaultMinBytes
+	}
 	if c.MaxConnections == 0 {
 		c.MaxConnections = defaultMaxConnections
 	}
@@ -315,6 +349,13 @@ func (c Config) withDefaults() Config {
 func (c Config) validateCommon() error {
 	if c.Congestion != "bbr" && c.Congestion != "reno" {
 		return errors.New("congestion: must be bbr or reno")
+	}
+	if _, err := compress.ParseDecision(c.CompressionAlgorithm, c.CompressionPreset); err != nil {
+		// The fixed message names the fields only; values are never echoed.
+		return errors.New("compressionAlgorithm/compressionPreset: invalid value")
+	}
+	if err := compress.ValidateMinBytes(c.CompressionMinBytes); err != nil {
+		return errors.New("compressionMinBytes: must be between 0 and 65536")
 	}
 	if c.MaxConnections < 1 || c.MaxConnections > 4096 {
 		return errors.New("maxConnections: must be between 1 and 4096")
@@ -502,4 +543,15 @@ func (c Config) UpBytesPerSecond() uint64 {
 // DownBytesPerSecond returns the configured download bandwidth in bytes per second.
 func (c Config) DownBytesPerSecond() uint64 {
 	return c.DownMbps * 1_000_000 / 8
+}
+
+// CompressionDecision returns the canonical host compression decision. The
+// configuration is already validated, so the fallback only protects callers
+// that construct Config values directly.
+func (c Config) CompressionDecision() compress.Decision {
+	d, err := compress.ParseDecision(c.CompressionAlgorithm, c.CompressionPreset)
+	if err != nil {
+		return compress.Decision{Algorithm: compress.AlgorithmNone}
+	}
+	return d
 }

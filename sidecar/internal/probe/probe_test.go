@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -62,6 +63,11 @@ func (a *probeTestAuth) count() int {
 
 func startProbeServer(t *testing.T, response []byte) (string, *probeTestBackend, *probeTestAuth) {
 	t.Helper()
+	return startProbeServerBodies(t, response, nil)
+}
+
+func startProbeServerBodies(t *testing.T, extended, legacy []byte) (string, *probeTestBackend, *probeTestAuth) {
+	t.Helper()
 	fixtures := filepath.Join("..", "..", "hy2-core", "internal", "integration_tests")
 	cert, err := tls.LoadX509KeyPair(filepath.Join(fixtures, "test.crt"), filepath.Join(fixtures, "test.key"))
 	if err != nil {
@@ -74,11 +80,12 @@ func startProbeServer(t *testing.T, response []byte) (string, *probeTestBackend,
 	backend := &probeTestBackend{}
 	auth := &probeTestAuth{}
 	s, err := server.NewServer(&server.Config{
-		TLSConfig:          server.TLSConfig{Certificates: []tls.Certificate{cert}},
-		Conn:               pc,
-		Outbound:           backend,
-		Authenticator:      auth,
-		CapabilityResponse: response,
+		TLSConfig:                server.TLSConfig{Certificates: []tls.Certificate{cert}},
+		Conn:                     pc,
+		Outbound:                 backend,
+		Authenticator:            auth,
+		CapabilityResponse:       extended,
+		CapabilityResponseLegacy: legacy,
 	})
 	if err != nil {
 		_ = pc.Close()
@@ -106,6 +113,34 @@ func TestCheckEnabled(t *testing.T) {
 	}
 	if tcp := backend.count(); tcp != 0 {
 		t.Fatalf("capability probe dialed backend: tcp=%d", tcp)
+	}
+}
+
+func TestCheckCapabilityOptInAndLegacyServer(t *testing.T) {
+	const legacy = `{"protocol":2,"enabled":true,"tcpAllowed":true,"disableBrutal":false,"tokenRequired":true}`
+	const extended = `{"protocol":2,"enabled":true,"tcpAllowed":true,"disableBrutal":false,"tokenRequired":true,"compressionAlgorithm":"zstd","compressionPreset":"best"}`
+
+	// A current server selects the extended document when the probe opts in.
+	addr, _, _ := startProbeServerBodies(t, []byte(extended), []byte(legacy))
+	result := Check(probeTestContext(t), addr)
+	if result.State != StateEnabled || result.Capability == nil {
+		t.Fatalf("state = %q, capability = %+v", result.State, result.Capability)
+	}
+	if result.Capability.CompressionAlgorithm != "zstd" || result.Capability.CompressionPreset != "best" {
+		t.Fatalf("compression = %q/%q, want zstd/best",
+			result.Capability.CompressionAlgorithm, result.Capability.CompressionPreset)
+	}
+
+	// An older server ignores the opt-in header and returns the five-field
+	// document; the current probe must still accept it.
+	addr, _, _ = startProbeServer(t, []byte(legacy))
+	result = Check(probeTestContext(t), addr)
+	if result.State != StateEnabled || result.Capability == nil {
+		t.Fatalf("legacy state = %q, capability = %+v", result.State, result.Capability)
+	}
+	if result.Capability.CompressionAlgorithm != "" || result.Capability.CompressionPreset != "" {
+		t.Fatalf("legacy compression = %q/%q, want undeclared",
+			result.Capability.CompressionAlgorithm, result.Capability.CompressionPreset)
 	}
 }
 
@@ -318,5 +353,112 @@ func TestParseCapabilityStrict(t *testing.T) {
 					tt.input, declaration, tt.protocol, tt.enabled, tt.tcp)
 			}
 		})
+	}
+}
+
+func TestParseCapabilityCompressionFields(t *testing.T) {
+	base := `"protocol":2,"enabled":true,"tcpAllowed":false,"disableBrutal":false,"tokenRequired":true`
+	tests := []struct {
+		name       string
+		body       string
+		wantAlg    string
+		wantPreset string
+		wantErr    bool
+	}{
+		{name: "legacy five fields", body: `{` + base + `}`},
+		{name: "zstd best", body: `{` + base + `,"compressionAlgorithm":"zstd","compressionPreset":"best"}`, wantAlg: "zstd", wantPreset: "best"},
+		{name: "zstd fast", body: `{` + base + `,"compressionAlgorithm":"zstd","compressionPreset":"fast"}`, wantAlg: "zstd", wantPreset: "fast"},
+		{name: "zstd better", body: `{` + base + `,"compressionAlgorithm":"zstd","compressionPreset":"better"}`, wantAlg: "zstd", wantPreset: "better"},
+		{name: "lz4 hc9", body: `{` + base + `,"compressionAlgorithm":"lz4","compressionPreset":"hc9"}`, wantAlg: "lz4", wantPreset: "hc9"},
+		{name: "s2 best", body: `{` + base + `,"compressionAlgorithm":"s2","compressionPreset":"best"}`, wantAlg: "s2", wantPreset: "best"},
+		{name: "lzma2 fast", body: `{` + base + `,"compressionAlgorithm":"lzma2","compressionPreset":"fast"}`, wantAlg: "lzma2", wantPreset: "fast"},
+		{name: "lzma2 better", body: `{` + base + `,"compressionAlgorithm":"lzma2","compressionPreset":"better"}`, wantAlg: "lzma2", wantPreset: "better"},
+		{name: "brotli q5", body: `{` + base + `,"compressionAlgorithm":"brotli","compressionPreset":"q5"}`, wantAlg: "brotli", wantPreset: "q5"},
+		{name: "brotli q11", body: `{` + base + `,"compressionAlgorithm":"brotli","compressionPreset":"q11"}`, wantAlg: "brotli", wantPreset: "q11"},
+		{name: "kanzi l3", body: `{` + base + `,"compressionAlgorithm":"kanzi","compressionPreset":"l3"}`, wantAlg: "kanzi", wantPreset: "l3"},
+		{name: "kanzi l9", body: `{` + base + `,"compressionAlgorithm":"kanzi","compressionPreset":"l9"}`, wantAlg: "kanzi", wantPreset: "l9"},
+		{name: "none", body: `{` + base + `,"compressionAlgorithm":"none"}`, wantAlg: "none"},
+		{name: "zstd without preset", body: `{` + base + `,"compressionAlgorithm":"zstd"}`, wantErr: true},
+		{name: "preset without algorithm", body: `{` + base + `,"compressionPreset":"fast"}`, wantErr: true},
+		{name: "none with preset", body: `{` + base + `,"compressionAlgorithm":"none","compressionPreset":"fast"}`, wantErr: true},
+		{name: "unknown algorithm", body: `{` + base + `,"compressionAlgorithm":"openzl"}`, wantErr: true},
+		{name: "unknown preset", body: `{` + base + `,"compressionAlgorithm":"zstd","compressionPreset":"turbo"}`, wantErr: true},
+		{name: "lz4 balanced", body: `{` + base + `,"compressionAlgorithm":"lz4","compressionPreset":"balanced"}`, wantErr: true},
+		{name: "s2 balanced", body: `{` + base + `,"compressionAlgorithm":"s2","compressionPreset":"balanced"}`, wantErr: true},
+		{name: "lzma2 balanced", body: `{` + base + `,"compressionAlgorithm":"lzma2","compressionPreset":"balanced"}`, wantErr: true},
+		{name: "lzma2 best", body: `{` + base + `,"compressionAlgorithm":"lzma2","compressionPreset":"best"}`, wantErr: true},
+		{name: "kanzi l10", body: `{` + base + `,"compressionAlgorithm":"kanzi","compressionPreset":"l10"}`, wantErr: true},
+		{name: "kanzi fast", body: `{` + base + `,"compressionAlgorithm":"kanzi","compressionPreset":"fast"}`, wantErr: true},
+		{name: "kanzi without preset", body: `{` + base + `,"compressionAlgorithm":"kanzi"}`, wantErr: true},
+		{name: "duplicate field", body: `{` + base + `,"compressionAlgorithm":"zstd","compressionAlgorithm":"zstd","compressionPreset":"fast"}`, wantErr: true},
+		{name: "wrong type", body: `{` + base + `,"compressionAlgorithm":1}`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseCapability([]byte(tt.body))
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("parseCapability(%s) unexpectedly succeeded: %+v", tt.body, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseCapability(%s): %v", tt.body, err)
+			}
+			if got.CompressionAlgorithm != tt.wantAlg || got.CompressionPreset != tt.wantPreset {
+				t.Fatalf("compression = %q/%q, want %q/%q",
+					got.CompressionAlgorithm, got.CompressionPreset, tt.wantAlg, tt.wantPreset)
+			}
+		})
+	}
+}
+
+func TestNewDeclarationWithCompressionJSON(t *testing.T) {
+	body, err := json.Marshal(NewDeclarationWithCompression(true, false, true, false, "zstd", ""))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want := `{"protocol":2,"enabled":true,"tcpAllowed":false,"disableBrutal":true,"tokenRequired":false,"compressionAlgorithm":"zstd","compressionPreset":"balanced"}`
+	if string(body) != want {
+		t.Fatalf("declaration = %s, want %s", body, want)
+	}
+
+	// "none" never carries a preset.
+	body, err = json.Marshal(NewDeclarationWithCompression(true, false, false, false, "none", "best"))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want = `{"protocol":2,"enabled":true,"tcpAllowed":false,"disableBrutal":false,"tokenRequired":false,"compressionAlgorithm":"none"}`
+	if string(body) != want {
+		t.Fatalf("declaration = %s, want %s", body, want)
+	}
+
+	// New algorithms default to fast when no preset is supplied.
+	body, err = json.Marshal(NewDeclarationWithCompression(true, false, false, false, "lz4", ""))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want = `{"protocol":2,"enabled":true,"tcpAllowed":false,"disableBrutal":false,"tokenRequired":false,"compressionAlgorithm":"lz4","compressionPreset":"fast"}`
+	if string(body) != want {
+		t.Fatalf("declaration = %s, want %s", body, want)
+	}
+
+	// Kanzi defaults to l3 when no level is supplied.
+	body, err = json.Marshal(NewDeclarationWithCompression(true, false, false, false, "kanzi", ""))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want = `{"protocol":2,"enabled":true,"tcpAllowed":false,"disableBrutal":false,"tokenRequired":false,"compressionAlgorithm":"kanzi","compressionPreset":"l3"}`
+	if string(body) != want {
+		t.Fatalf("declaration = %s, want %s", body, want)
+	}
+
+	body, err = json.Marshal(NewDeclarationWithCompression(true, false, false, false, "brotli", ""))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	want = `{"protocol":2,"enabled":true,"tcpAllowed":false,"disableBrutal":false,"tokenRequired":false,"compressionAlgorithm":"brotli","compressionPreset":"q5"}`
+	if string(body) != want {
+		t.Fatalf("declaration = %s, want %s", body, want)
 	}
 }

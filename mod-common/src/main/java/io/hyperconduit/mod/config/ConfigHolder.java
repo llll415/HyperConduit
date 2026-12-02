@@ -37,6 +37,22 @@ public final class ConfigHolder {
 
     /** Records the directory that contains {@link HyperConduitConfig#FILE_NAME}. */
     public static void install(Path configDir) {
+        install(configDir, null, null);
+    }
+
+    private static String modVersion;
+    private static java.util.function.Predicate<String> newerVersion;
+
+    public static HyperConduitConfig initialize(Path configDir, String version,
+                                                java.util.function.Predicate<String> isNewer) {
+        HyperConduitConfig config = HyperConduitConfig.initialize(configDir, version, isNewer);
+        install(configDir, version, isNewer);
+        return config;
+    }
+
+    private static void install(Path configDir, String version, java.util.function.Predicate<String> isNewer) {
+        modVersion = version;
+        newerVersion = isNewer;
         ConfigHolder.configDir = Objects.requireNonNull(configDir, "configDir")
                 .toAbsolutePath()
                 .normalize();
@@ -71,7 +87,7 @@ public final class ConfigHolder {
         if (directory == null) {
             return null;
         }
-        return HyperConduitConfig.load(directory);
+        return HyperConduitConfig.load(directory, newerVersion);
     }
 
     /**
@@ -130,9 +146,9 @@ public final class ConfigHolder {
     public static synchronized HyperConduitConfig update(Consumer<HyperConduitConfig> mutation) {
         Objects.requireNonNull(mutation, "mutation");
         Path directory = configDir();
-        HyperConduitConfig config = HyperConduitConfig.load(directory);
+        HyperConduitConfig config = HyperConduitConfig.load(directory, newerVersion);
         mutation.accept(config);
-        config.save(directory);
+        config.save(directory, modVersion);
         return config.copy();
     }
 
@@ -154,11 +170,11 @@ public final class ConfigHolder {
         Objects.requireNonNull(expected, "expected");
         Objects.requireNonNull(edited, "edited");
         Path directory = configDir();
-        HyperConduitConfig current = HyperConduitConfig.load(directory);
+        HyperConduitConfig current = HyperConduitConfig.load(directory, newerVersion);
         if (!current.equals(expected)) {
             throw new IllegalStateException("config_conflict");
         }
-        edited.save(directory);
+        edited.save(directory, modVersion);
         return edited.copy();
     }
 

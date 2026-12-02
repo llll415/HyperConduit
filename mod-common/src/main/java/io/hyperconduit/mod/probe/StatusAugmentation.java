@@ -1,8 +1,10 @@
 package io.hyperconduit.mod.probe;
 
 import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import io.hyperconduit.sidecar.CompressionDetails;
 
 /**
  * Pure status-JSON augmentation used by the packet mixin and by tests.
@@ -50,14 +52,33 @@ public final class StatusAugmentation {
         }
     }
 
-    /** Adds a complete declaration to an already encoded status object. Input is not mutated. */
+    /**
+     * Adds a complete declaration to an already encoded status object. Input is not mutated.
+     *
+     * <p>The {@code hyperconduit} object remains the strict original five fields. Compression is
+     * written to the sibling {@link CapabilityJson#COMPRESSION_KEY} object so an older reader that
+     * rejects extra declaration keys still sees the full policy.
+     */
     public static JsonElement decorate(JsonElement json, CapabilityDetails details) {
         if (json == null || !json.isJsonObject() || details == null || !details.policyComplete()) {
             return json;
         }
         JsonElement copy = json.deepCopy();
-        copy.getAsJsonObject().add("hyperconduit", details.toJson());
+        JsonObject root = copy.getAsJsonObject();
+        root.add("hyperconduit", details.toJson());
+        if (details.compression() != null) {
+            root.add(CapabilityJson.COMPRESSION_KEY, compressionJson(details.compression()));
+        }
         return copy;
+    }
+
+    private static JsonObject compressionJson(CompressionDetails compression) {
+        JsonObject object = new JsonObject();
+        object.addProperty("algorithm", compression.algorithm());
+        if (compression.preset() != null) {
+            object.addProperty("preset", compression.preset());
+        }
+        return object;
     }
 
     /**

@@ -116,6 +116,160 @@ class TunnelConfigValuesTest {
     }
 
     @Test
+    void normalizesCompressionAndRejectsUnknownValues() {
+        HyperConduitConfig config = new HyperConduitConfig();
+        assertEquals("none", TunnelConfigValues.describe(
+                config, TunnelConfigKey.COMPRESSION_ALGORITHM));
+        assertEquals("fast", TunnelConfigValues.describe(
+                config, TunnelConfigKey.COMPRESSION_PRESET));
+
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_ALGORITHM, "ZSTD");
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_PRESET, "BEST");
+        assertEquals("zstd", config.compressionAlgorithm);
+        assertEquals("best", config.compressionPreset);
+
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_ALGORITHM, "LZ4");
+        assertEquals("lz4", config.compressionAlgorithm);
+        assertEquals("fast", config.compressionPreset,
+                "an unavailable zstd preset must fall back to fast when switching to LZ4");
+
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_PRESET, "hc9");
+        assertEquals("hc9", config.compressionPreset);
+
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_ALGORITHM, "S2");
+        assertEquals("s2", config.compressionAlgorithm);
+        assertEquals("fast", config.compressionPreset);
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_PRESET, "BETTER");
+        assertEquals("better", config.compressionPreset);
+
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_ALGORITHM, "LZMA2");
+        assertEquals("lzma2", config.compressionAlgorithm);
+        assertEquals("better", config.compressionPreset);
+
+        assertThrows(TunnelCommandException.class,
+                () -> TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_ALGORITHM, "gzip"));
+        assertThrows(TunnelCommandException.class,
+                () -> TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_PRESET, "fastest"));
+        assertThrows(TunnelCommandException.class,
+                () -> TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_PRESET, "best"),
+                "LZMA2 does not expose best");
+    }
+
+    @Test
+    void lz4AcceptsFastAndAllHighCompressionLevels() {
+        HyperConduitConfig config = new HyperConduitConfig();
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_ALGORITHM, "lz4");
+
+        for (String preset : List.of("fast", "hc1", "hc2", "hc3", "hc4", "hc5",
+                "hc6", "hc7", "hc8", "hc9")) {
+            TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_PRESET, preset);
+            assertEquals(preset, config.compressionPreset);
+        }
+
+        assertThrows(TunnelCommandException.class,
+                () -> TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_PRESET, "balanced"));
+    }
+
+    @Test
+    void s2AcceptsOnlyItsThreeLevels() {
+        HyperConduitConfig config = new HyperConduitConfig();
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_ALGORITHM, "s2");
+
+        for (String preset : List.of("fast", "better", "best")) {
+            TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_PRESET, preset);
+            assertEquals(preset, config.compressionPreset);
+        }
+
+        for (String preset : List.of("balanced", "hc1")) {
+            assertThrows(TunnelCommandException.class,
+                    () -> TunnelConfigValues.apply(
+                            config, TunnelConfigKey.COMPRESSION_PRESET, preset));
+        }
+    }
+
+    @Test
+    void lzma2AcceptsFastAndBetter() {
+        HyperConduitConfig config = new HyperConduitConfig();
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_ALGORITHM, "lzma2");
+
+        for (String preset : List.of("fast", "better")) {
+            TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_PRESET, preset);
+            assertEquals(preset, config.compressionPreset);
+        }
+
+        for (String preset : List.of("best", "balanced", "hc1")) {
+            assertThrows(TunnelCommandException.class,
+                    () -> TunnelConfigValues.apply(
+                            config, TunnelConfigKey.COMPRESSION_PRESET, preset));
+        }
+    }
+
+    @Test
+    void brotliDefaultsToQualityFourAndAcceptsEveryQuality() {
+        HyperConduitConfig config = new HyperConduitConfig();
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_ALGORITHM, "BROTLI");
+
+        assertEquals("brotli", config.compressionAlgorithm);
+        assertEquals("q5", config.compressionPreset,
+                "Brotli must fall back to its own default rather than fast");
+
+        for (int quality = 0; quality <= 11; quality++) {
+            String preset = "q" + quality;
+            TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_PRESET, "Q" + quality);
+            assertEquals(preset, config.compressionPreset);
+        }
+
+        for (String preset : List.of("fast", "balanced", "hc1", "q12", "q")) {
+            assertThrows(TunnelCommandException.class,
+                    () -> TunnelConfigValues.apply(
+                            config, TunnelConfigKey.COMPRESSION_PRESET, preset));
+        }
+    }
+
+    @Test
+    void kanziDefaultsToLevelThreeAndAcceptsEveryLevel() {
+        HyperConduitConfig config = new HyperConduitConfig();
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_ALGORITHM, "KANZI");
+
+        assertEquals("kanzi", config.compressionAlgorithm);
+        assertEquals("l3", config.compressionPreset,
+                "Kanzi must fall back to its own default rather than fast");
+
+        for (int level = 0; level <= 9; level++) {
+            String preset = "l" + level;
+            TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_PRESET, "L" + level);
+            assertEquals(preset, config.compressionPreset);
+        }
+
+        for (String preset : List.of("fast", "balanced", "hc1", "q5", "l10", "l")) {
+            assertThrows(TunnelCommandException.class,
+                    () -> TunnelConfigValues.apply(
+                            config, TunnelConfigKey.COMPRESSION_PRESET, preset));
+        }
+    }
+
+    @Test
+    void appliesCompressionMinBlockBytesAndUsesTheApprovedError() {
+        HyperConduitConfig config = new HyperConduitConfig();
+        assertEquals("64", TunnelConfigValues.describe(config, TunnelConfigKey.COMPRESSION_MIN_BYTES));
+
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_MIN_BYTES, "0");
+        assertEquals(0, config.compressionMinBytes);
+        assertEquals("0", TunnelConfigValues.describe(config, TunnelConfigKey.COMPRESSION_MIN_BYTES));
+
+        TunnelConfigValues.apply(config, TunnelConfigKey.COMPRESSION_MIN_BYTES, "65536");
+        assertEquals(65536, config.compressionMinBytes);
+
+        for (String invalid : List.of("-1", "65537", "abc", "")) {
+            TunnelCommandException failure = assertThrows(TunnelCommandException.class,
+                    () -> TunnelConfigValues.apply(
+                            new HyperConduitConfig(), TunnelConfigKey.COMPRESSION_MIN_BYTES, invalid));
+            assertEquals("最小压缩块大小无效，请输入 0 至 65536 之间的整数。",
+                    failure.getMessage(), invalid);
+        }
+    }
+
+    @Test
     void appliesBooleans() {
         HyperConduitConfig config = new HyperConduitConfig();
 
@@ -229,6 +383,21 @@ class TunnelConfigValuesTest {
         assertTrue(TunnelConfigValues
                 .explain(new IllegalStateException("config_proxy_protocol_sources_required"))
                 .contains("可信来源"));
+        assertTrue(TunnelConfigValues
+                .explain(new IllegalStateException("config_compression_algorithm"))
+                .contains("none、zstd、lz4、s2、lzma2、brotli 或 kanzi"));
+        assertTrue(TunnelConfigValues
+                .explain(new IllegalStateException("config_compression_preset"))
+                .contains("hc1–hc9"));
+        assertTrue(TunnelConfigValues
+                .explain(new IllegalStateException("config_compression_preset"))
+                .contains("Brotli 支持 q0–q11"));
+        assertTrue(TunnelConfigValues
+                .explain(new IllegalStateException("config_compression_preset"))
+                .contains("Kanzi 支持 l0–l9"));
+        assertTrue(TunnelConfigValues
+                .explain(new IllegalStateException("config_compression_min_bytes"))
+                .contains("最小压缩块大小无效"));
 
         String secret = "SECRET_TOKEN";
         String message = TunnelConfigValues.explain(new IllegalStateException(secret));

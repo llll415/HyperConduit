@@ -9,6 +9,7 @@ import io.hyperconduit.mod.probe.CapabilityDetails;
 import io.hyperconduit.mod.probe.CapabilityListenerRegistry;
 import io.hyperconduit.mod.probe.TunnelListenerState;
 import io.hyperconduit.sidecar.BridgeInitializer;
+import io.hyperconduit.sidecar.CompressionDetails;
 import io.hyperconduit.sidecar.SidecarException;
 import io.hyperconduit.sidecar.SidecarProcess;
 import io.netty.bootstrap.ServerBootstrap;
@@ -110,7 +111,9 @@ public abstract class ServerConnectionListenerMixin implements TunnelListenerSta
             int port = vanilla == null ? requested.getPort() : ((InetSocketAddress) vanilla.channel().localAddress()).getPort();
             // Snapshot this listener's policy now; later config edits cannot change it until a
             // controlled restart publishes the replacement process's READY policy.
-            handle = hyperconduit$listeners.add(vanilla, config.disableBrutal, !config.serverToken.isEmpty());
+            handle = hyperconduit$listeners.add(vanilla, config.disableBrutal,
+                    !config.serverToken.isEmpty(),
+                    CompressionDetails.of(config.compressionAlgorithm, config.compressionPreset));
             byte[] random = new byte[32];
             new SecureRandom().nextBytes(random);
             String secret = HexFormat.of().formatHex(random);

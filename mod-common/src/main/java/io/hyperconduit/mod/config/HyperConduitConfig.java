@@ -6,6 +6,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
+import io.hyperconduit.sidecar.CompressionDetails;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -48,7 +49,7 @@ import java.util.Set;
  *
  * <p>This is a brand-new schema stored in {@value #FILE_NAME}. The legacy
  * {@code hyperconduit.json} file is deliberately not read or upgraded. The file is strict:
- * duplicate or unknown keys, comments, single-quoted strings, trailing content, non-canonical
+ * duplicate or unknown keys, single-quoted strings, trailing content, non-canonical
  * integers, wrong JSON types, malformed UTF-8 and values outside the documented ranges are
  * rejected rather than silently repaired.
  *
@@ -58,10 +59,24 @@ import java.util.Set;
 public final class HyperConduitConfig {
 
     static final String FILE_NAME = "hyperconduit-hy2.json";
+    private String modVersion;
+
+    private static final class InvalidConfigFile extends IllegalStateException {
+        InvalidConfigFile(String code) {
+            super(code);
+        }
+    }
     static final int MAX_JSON_BYTES = 64 * 1024;
 
     private static final int MAX_MBPS = 1_000_000;
     private static final int MAX_TOKEN_LENGTH = 1024;
+    /**
+     * Upper bound for {@link #compressionMinBytes}. It equals the sidecar's {@code compress.MaxBlock}
+     * (64 KiB), the largest payload of one compressed frame.
+     */
+    public static final int MAX_COMPRESSION_MIN_BYTES = 64 * 1024;
+    /** Default block threshold, matching the sidecar's previous fixed 64-byte minimum. */
+    public static final int DEFAULT_COMPRESSION_MIN_BYTES = 64;
     private static final int MIN_CONNECT_TIMEOUT_MS = 100;
     private static final int MAX_CONNECT_TIMEOUT_MS = 120_000;
     private static final int MIN_MAX_CONNECTIONS = 1;
@@ -85,6 +100,30 @@ public final class HyperConduitConfig {
     public boolean disableBrutal = false;
     /** When true, the server accepts only HyperConduit UDP sessions. */
     public boolean disableVanillaTcp = false;
+    /**
+     * Host-only tunnel compression algorithm: {@code none} (default), {@code zstd}, {@code lz4},
+     * {@code s2}, {@code lzma2}, {@code brotli} or {@code kanzi}. The last four are experimental.
+     * Both directions follow the listening host's settings after a tunnel restart.
+     */
+    public String compressionAlgorithm = "none";
+    /**
+     * Host-only compression preset. Zstd accepts {@code fast} (default), {@code balanced},
+     * {@code better} or {@code best}; lz4 accepts {@code fast} or {@code hc1}–{@code hc9}; s2
+     * accepts {@code fast}, {@code better} or {@code best}; lzma2 accepts {@code fast} or
+     * {@code better}; brotli accepts quality {@code q0}–{@code q11} (default {@code q5});
+     * kanzi accepts levels {@code l0}–{@code l9} (default {@code l3}).
+     * LZMA2 {@code better} can take seconds per repetitive block; Kanzi {@code l0} sends raw
+     * blocks and {@code l8}/{@code l9} allocate substantially more memory per block.
+     * Ignored while {@link #compressionAlgorithm} is {@code none}.
+     */
+    public String compressionPreset = "fast";
+    /**
+     * Host-only compressed-block threshold in bytes. A tunnel block smaller than this value is sent
+     * raw instead of being compressed; {@code 0} disables the size check. Only the listening host
+     * reads this value, and it applies to both directions and every algorithm. The default keeps
+     * the previous fixed 64-byte threshold; the upper bound equals the sidecar's maximum block size.
+     */
+    public int compressionMinBytes = DEFAULT_COMPRESSION_MIN_BYTES;
     /** Optional HY2 client token. */
     public String clientToken = "";
     /** Optional HY2 server token. */
@@ -114,6 +153,10 @@ public final class HyperConduitConfig {
         copy.congestion = congestion;
         copy.disableBrutal = disableBrutal;
         copy.disableVanillaTcp = disableVanillaTcp;
+        copy.modVersion = modVersion;
+        copy.compressionAlgorithm = compressionAlgorithm;
+        copy.compressionPreset = compressionPreset;
+        copy.compressionMinBytes = compressionMinBytes;
         copy.clientToken = clientToken;
         copy.serverToken = serverToken;
         copy.connectTimeoutMs = connectTimeoutMs;
@@ -136,6 +179,32 @@ public final class HyperConduitConfig {
      *         large, malformed, contains unknown keys or fails validation
      */
     public static HyperConduitConfig load(Path configDir) {
+        return load(configDir, null);
+    }
+
+    public static HyperConduitConfig initialize(Path configDir, String version,
+                                                java.util.function.Predicate<String> isNewer) {
+        Objects.requireNonNull(version, "version");
+        Objects.requireNonNull(isNewer, "isNewer");
+        HyperConduitConfig config;
+        boolean reset = false;
+        try {
+            config = load(configDir, isNewer);
+        } catch (InvalidConfigFile invalid) {
+            config = new HyperConduitConfig();
+            reset = true;
+        }
+        if (!version.equals(config.modVersion)) {
+            config.modVersion = version;
+            config.save(configDir);
+        }
+        if (reset) {
+            System.err.println("[HyperConduit] 配置文件无效，已用默认配置覆盖。");
+        }
+        return config;
+    }
+
+    static HyperConduitConfig load(Path configDir, java.util.function.Predicate<String> isNewer) {
         Objects.requireNonNull(configDir, "configDir");
         Path file = configDir.resolve(FILE_NAME);
 
@@ -152,7 +221,7 @@ public final class HyperConduitConfig {
             throw new IllegalStateException("config_invalid");
         }
         if (attributes.size() > MAX_JSON_BYTES) {
-            throw new IllegalStateException("config_too_large");
+            throw new InvalidConfigFile("config_too_large");
         }
 
         byte[] bytes;
@@ -162,13 +231,43 @@ public final class HyperConduitConfig {
             throw new IllegalStateException("config_read", e);
         }
         if (bytes.length > MAX_JSON_BYTES) {
-            throw new IllegalStateException("config_too_large");
+            throw new InvalidConfigFile("config_too_large");
         }
 
-        HyperConduitConfig config = readStrictJson(decodeUtf8(bytes));
-        config.normalize();
-        config.validate();
-        return config;
+        String json;
+        try {
+            json = withoutLineComments(decodeUtf8(bytes));
+        } catch (IllegalStateException invalid) {
+            throw new InvalidConfigFile(invalid.getMessage());
+        }
+        if (isNewer != null && hasNewerVersion(json, isNewer)) {
+            throw new IllegalStateException("config_newer_version");
+        }
+        try {
+            HyperConduitConfig config = readStrictJson(json);
+            config.normalize();
+            config.validate();
+            return config;
+        } catch (IllegalStateException invalid) {
+            throw new InvalidConfigFile(invalid.getMessage());
+        }
+    }
+
+    private static boolean hasNewerVersion(String json, java.util.function.Predicate<String> isNewer) {
+        try (JsonReader reader = new JsonReader(new StringReader(json))) {
+            reader.setLenient(false);
+            reader.beginObject();
+            while (reader.hasNext()) {
+                if (reader.nextName().equals("modVersion") && reader.peek() == JsonToken.STRING) {
+                    if (isNewer.test(reader.nextString())) return true;
+                } else {
+                    reader.skipValue();
+                }
+            }
+        } catch (IOException | IllegalStateException ignored) {
+            // The regular parser reports invalid content.
+        }
+        return false;
     }
 
     /**
@@ -213,11 +312,33 @@ public final class HyperConduitConfig {
             throw new IllegalStateException("config_congestion");
         }
 
+        validateCompression();
+
         validateToken(clientToken, "config_client_token");
         validateToken(serverToken, "config_server_token");
         checkRange(connectTimeoutMs, MIN_CONNECT_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS, "config_connect_timeout");
         checkRange(maxConnections, MIN_MAX_CONNECTIONS, MAX_MAX_CONNECTIONS, "config_max_connections");
         validateProxyProtocol();
+    }
+
+    private void validateCompression() {
+        if (compressionAlgorithm == null) {
+            throw new IllegalStateException("config_compression_algorithm");
+        }
+        String algorithm = compressionAlgorithm.toLowerCase(Locale.ROOT);
+        if (!CompressionDetails.isAlgorithm(algorithm)) {
+            throw new IllegalStateException("config_compression_algorithm");
+        }
+        if (compressionPreset == null) {
+            throw new IllegalStateException("config_compression_preset");
+        }
+        String preset = compressionPreset.toLowerCase(Locale.ROOT);
+        if (!CompressionDetails.isPreset(preset)
+                || (!CompressionDetails.NONE.equals(algorithm)
+                        && !CompressionDetails.isPresetFor(algorithm, preset))) {
+            throw new IllegalStateException("config_compression_preset");
+        }
+        checkRange(compressionMinBytes, 0, MAX_COMPRESSION_MIN_BYTES, "config_compression_min_bytes");
     }
 
     private void validateProxyProtocol() {
@@ -447,6 +568,12 @@ public final class HyperConduitConfig {
         if (congestion != null) {
             congestion = congestion.toLowerCase(Locale.ROOT);
         }
+        if (compressionAlgorithm != null) {
+            compressionAlgorithm = compressionAlgorithm.toLowerCase(Locale.ROOT);
+        }
+        if (compressionPreset != null) {
+            compressionPreset = compressionPreset.toLowerCase(Locale.ROOT);
+        }
         if (proxyProtocolTrustedSources != null) {
             proxyProtocolTrustedSources = new ArrayList<>(proxyProtocolTrustedSources);
         }
@@ -493,12 +620,19 @@ public final class HyperConduitConfig {
                     throw new StrictConfigException("config_duplicate_field");
                 }
                 switch (name) {
+                    case "modVersion" -> {
+                        config.modVersion = readString(reader);
+                        if (config.modVersion.isBlank()) throw new StrictConfigException("config_invalid");
+                    }
                     case "enabled" -> config.enabled = readBoolean(reader);
                     case "upMbps" -> config.upMbps = readInt(reader);
                     case "downMbps" -> config.downMbps = readInt(reader);
                     case "congestion" -> config.congestion = readString(reader);
                     case "disableBrutal" -> config.disableBrutal = readBoolean(reader);
                     case "disableVanillaTcp" -> config.disableVanillaTcp = readBoolean(reader);
+                    case "compressionAlgorithm" -> config.compressionAlgorithm = readString(reader);
+                    case "compressionPreset" -> config.compressionPreset = readString(reader);
+                    case "compressionMinBytes" -> config.compressionMinBytes = readInt(reader);
                     case "clientToken" -> config.clientToken = readString(reader);
                     case "serverToken" -> config.serverToken = readString(reader);
                     case "connectTimeoutMs" -> config.connectTimeoutMs = readInt(reader);
@@ -520,6 +654,33 @@ public final class HyperConduitConfig {
             throw new IllegalStateException("config_invalid");
         }
         return config;
+    }
+
+    private static String withoutLineComments(String json) {
+        StringBuilder result = new StringBuilder(json.length());
+        boolean quoted = false;
+        for (int i = 0; i < json.length(); i++) {
+            char c = json.charAt(i);
+            if (!quoted && c == '/' && i + 1 < json.length() && json.charAt(i + 1) == '/') {
+                result.append(' ');
+                while (i + 1 < json.length() && json.charAt(i + 1) != '\n' && json.charAt(i + 1) != '\r') {
+                    i++;
+                }
+                continue;
+            }
+            result.append(c);
+            if (quoted && c == '\\' && i + 1 < json.length()) {
+                result.append(json.charAt(++i));
+            } else if (c == '"') {
+                quoted = !quoted;
+            }
+        }
+        return result.toString();
+    }
+
+    void save(Path configDir, String version) {
+        if (version != null) modVersion = version;
+        save(configDir);
     }
 
     private static boolean readBoolean(JsonReader reader) throws IOException {
@@ -588,12 +749,16 @@ public final class HyperConduitConfig {
 
     private byte[] toJsonBytes() {
         JsonObject json = new JsonObject();
+        if (modVersion != null) json.addProperty("modVersion", modVersion);
         json.addProperty("enabled", enabled);
         json.addProperty("upMbps", upMbps);
         json.addProperty("downMbps", downMbps);
         json.addProperty("congestion", congestion);
         json.addProperty("disableBrutal", disableBrutal);
         json.addProperty("disableVanillaTcp", disableVanillaTcp);
+        json.addProperty("compressionAlgorithm", compressionAlgorithm);
+        json.addProperty("compressionPreset", compressionPreset);
+        json.addProperty("compressionMinBytes", compressionMinBytes);
         json.addProperty("clientToken", clientToken);
         json.addProperty("serverToken", serverToken);
         json.addProperty("connectTimeoutMs", connectTimeoutMs);
@@ -604,7 +769,38 @@ public final class HyperConduitConfig {
             sources.add(source);
         }
         json.add("proxyProtocolTrustedSources", sources);
-        return GSON.toJson(json).getBytes(StandardCharsets.UTF_8);
+        String text = GSON.toJson(json)
+                .replace("\n  \"modVersion\":", "\n  // 最后写入此配置的 HyperConduit 版本。\n  \"modVersion\":")
+                .replace("\n  \"enabled\":", "\n  // 是否启用 HyperConduit，默认关闭。\n  \"enabled\":")
+                .replace("\n  \"upMbps\":", "\n  // 客户端上传带宽；主机单连接 Brutal 发送上限。单位 Mbps，0 不声明。\n  \"upMbps\":")
+                .replace("\n  \"downMbps\":", "\n  // 客户端下载带宽；主机单连接 Brutal 接收上限。单位 Mbps，0 不声明。\n  \"downMbps\":")
+                .replace("\n  \"congestion\":", "\n  // 不使用 Brutal 时的拥塞控制：bbr（默认）或 reno。\n  \"congestion\":")
+                .replace("\n  \"disableBrutal\":", "\n  // 仅主机生效：禁用双向 Brutal，双方各自使用 BBR 或 Reno。\n  \"disableBrutal\":")
+                .replace("\n  \"disableVanillaTcp\":", "\n  // 仅主机生效：仅允许隧道连接。修改后重启服务端；局域网主机需重新开放。\n  \"disableVanillaTcp\":")
+                .replace("\n  \"compressionAlgorithm\":", """
+
+                          // 仅主机生效，上下行使用同一设置，重启隧道后生效。
+                          // none（默认关闭）、zstd、lz4；实验性：s2、lzma2、brotli、kanzi。
+                          "compressionAlgorithm":""")
+                .replace("\n  \"compressionPreset\":", """
+
+                          // zstd: fast（默认）、balanced、better、best；lz4: fast（默认）、hc1–hc9。
+                          // s2: fast（默认）、better、best；lzma2: fast（默认）、better。
+                          // brotli: q0–q11（默认 q5）；kanzi: l0–l9（默认 l3）。
+                          // LZMA2 better 处理重复数据时单块可能耗时数秒。
+                          // Kanzi l0 不压缩，l8/l9 的内存分配开销较高。
+                          "compressionPreset":""")
+                .replace("\n  \"compressionMinBytes\":", """
+
+                          // 小于此值的隧道数据块不尝试压缩。范围 0–65536 字节，默认 64；0 表示不按大小跳过。
+                          "compressionMinBytes":""")
+                .replace("\n  \"clientToken\":", "\n  // 连接远端主机时使用的访问口令，留空表示不发送口令。\n  \"clientToken\":")
+                .replace("\n  \"serverToken\":", "\n  // 仅主机生效：隧道访客必须提供的访问口令，留空不要求口令。\n  \"serverToken\":")
+                .replace("\n  \"connectTimeoutMs\":", "\n  // 建立隧道或连接后端的超时，单位毫秒，范围 100–120000，默认 5000。\n  \"connectTimeoutMs\":")
+                .replace("\n  \"maxConnections\":", "\n  // 仅主机生效：隧道连接数上限，范围 1–4096，默认 64。\n  \"maxConnections\":")
+                .replace("\n  \"proxyProtocolV2\":", "\n  // 仅主机生效：接收可信中转发送的 Proxy Protocol v2，默认关闭。\n  \"proxyProtocolV2\":")
+                .replace("\n  \"proxyProtocolTrustedSources\":", "\n  // 可信中转的 IP 或 CIDR 列表，最多 128 条；默认仅信任 IPv4 和 IPv6 回环地址。\n  \"proxyProtocolTrustedSources\":");
+        return text.getBytes(StandardCharsets.UTF_8);
     }
 
     private static void writePrivateAtomically(Path directory, String fileName, byte[] json) throws IOException {
@@ -738,6 +934,8 @@ public final class HyperConduitConfig {
     @Override
     public String toString() {
         return "HyperConduitConfig{enabled=" + enabled + ", congestion='" + congestion
+                + "', compression='" + compressionAlgorithm + "/" + compressionPreset
+                + "/" + compressionMinBytes
                 + "', clientTokenSet=" + !clientToken.isEmpty()
                 + ", serverTokenSet=" + !serverToken.isEmpty()
                 + ", proxyProtocolV2=" + proxyProtocolV2 + '}';
@@ -760,6 +958,10 @@ public final class HyperConduitConfig {
                 && maxConnections == that.maxConnections
                 && proxyProtocolV2 == that.proxyProtocolV2
                 && Objects.equals(congestion, that.congestion)
+                && Objects.equals(compressionAlgorithm, that.compressionAlgorithm)
+                && Objects.equals(modVersion, that.modVersion)
+                && Objects.equals(compressionPreset, that.compressionPreset)
+                && compressionMinBytes == that.compressionMinBytes
                 && Objects.equals(clientToken, that.clientToken)
                 && Objects.equals(serverToken, that.serverToken)
                 && Objects.equals(proxyProtocolTrustedSources, that.proxyProtocolTrustedSources);
@@ -768,7 +970,7 @@ public final class HyperConduitConfig {
     @Override
     public int hashCode() {
         return Objects.hash(enabled, upMbps, downMbps, congestion, disableBrutal, disableVanillaTcp,
-                clientToken, serverToken, connectTimeoutMs, maxConnections, proxyProtocolV2,
-                proxyProtocolTrustedSources);
+                modVersion, compressionAlgorithm, compressionPreset, compressionMinBytes, clientToken, serverToken,
+                connectTimeoutMs, maxConnections, proxyProtocolV2, proxyProtocolTrustedSources);
     }
 }

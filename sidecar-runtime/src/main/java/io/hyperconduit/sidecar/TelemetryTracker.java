@@ -28,10 +28,18 @@ final class TelemetryTracker {
     private static final int MAX_DEPTH = 8;
     private static final Set<String> ROOT_FIELDS = Set.of(
             "version", "event", "sequence", "elapsedNanos", "connections", "truncated");
-    private static final Set<String> CONNECTION_FIELDS = Set.of(
+    /** Older sidecars also emitted an empty binding list; it carries no telemetry we display. */
+    private static final Set<String> OPTIONAL_ROOT_FIELDS = Set.of("bindings");
+    private static final Set<String> REQUIRED_CONNECTION_FIELDS = Set.of(
             "id", "congestion", "txTargetBytesPerSecond", "smoothedRttNanos",
             "bytesSent", "bytesReceived");
+    private static final Set<String> OPTIONAL_CONNECTION_FIELDS = Set.of(
+            "compression", "rttP95Nanos", "rttSamples");
     private static final Set<String> CONGESTIONS = Set.of("bbr", "reno", "brutal");
+    private static final Set<String> COMPRESSION_FIELDS = Set.of(
+            "algorithm", "preset", "streams",
+            "txPlaintextBytes", "txFramedBytes", "rxPlaintextBytes", "rxFramedBytes",
+            "txCodecP95Nanos", "rxCodecP95Nanos", "txCodecSamples", "rxCodecSamples");
     private static final Pattern SEQUENCE = Pattern.compile("\"sequence\"\\s*:\\s*([1-9][0-9]*)");
     private static final Pattern ELAPSED = Pattern.compile("\"elapsedNanos\"\\s*:\\s*([1-9][0-9]*)");
     private static final Object NULL = new Object();
@@ -46,9 +54,46 @@ final class TelemetryTracker {
     record JsonNumber(String text) {}
 
     record Sample(long id, String congestion, long txTargetBytesPerSecond,
-                  long smoothedRttNanos, long bytesSent, long bytesReceived) {}
+                  long smoothedRttNanos, long bytesSent, long bytesReceived,
+                  CompressionDetails compression, long streams, long rttP95Nanos,
+                  long txPlaintextBytes, long txFramedBytes,
+                  long rxPlaintextBytes, long rxFramedBytes,
+                  long txCodecP95Nanos, long rxCodecP95Nanos,
+                  long txCodecSamples, long rxCodecSamples) {}
 
     record Frame(long sequence, long elapsedNanos, boolean truncated, List<Sample> connections) {}
+
+    /** Optional nested compression object; absent/invalid values collapse to zeros. */
+    record Compression(CompressionDetails details, long streams, long txPlaintextBytes,
+                       long txFramedBytes, long rxPlaintextBytes, long rxFramedBytes,
+                       long txCodecP95Nanos, long rxCodecP95Nanos,
+                       long txCodecSamples, long rxCodecSamples) {
+        static final Compression ABSENT = new Compression(null, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
+
+    private static Compression optionalCompression(Object value) {
+        if (!(value instanceof Map<?, ?> raw)) return Compression.ABSENT;
+        @SuppressWarnings("unchecked")
+        Map<String, Object> map = (Map<String, Object>) raw;
+        for (String key : map.keySet()) {
+            if (!COMPRESSION_FIELDS.contains(key)) return Compression.ABSENT;
+        }
+        if (!(map.get("algorithm") instanceof String algorithm)) return Compression.ABSENT;
+        Object presetValue = map.get("preset");
+        String preset = presetValue instanceof String text ? text : null;
+        CompressionDetails details = CompressionDetails.of(algorithm, preset);
+        if (details == null) return Compression.ABSENT;
+        return new Compression(details,
+                optionalNonNegative(map.get("streams")),
+                optionalNonNegative(map.get("txPlaintextBytes")),
+                optionalNonNegative(map.get("txFramedBytes")),
+                optionalNonNegative(map.get("rxPlaintextBytes")),
+                optionalNonNegative(map.get("rxFramedBytes")),
+                optionalNonNegative(map.get("txCodecP95Nanos")),
+                optionalNonNegative(map.get("rxCodecP95Nanos")),
+                optionalNonNegative(map.get("txCodecSamples")),
+                optionalNonNegative(map.get("rxCodecSamples")));
+    }
 
     private record Counters(long bytesSent, long bytesReceived) {}
 
@@ -129,7 +174,10 @@ final class TelemetryTracker {
     /** Returns a validated frame, or {@code null} if any stats field is invalid. */
     static Frame parseStats(Map<String, Object> root) {
         try {
-            if (!root.keySet().equals(ROOT_FIELDS)) return null;
+            if (!root.keySet().containsAll(ROOT_FIELDS)) return null;
+            for (String key : root.keySet()) {
+                if (!ROOT_FIELDS.contains(key) && !OPTIONAL_ROOT_FIELDS.contains(key)) return null;
+            }
             if (!isVersionOne(root.get("version"))) return null;
             if (!"stats".equals(root.get("event"))) return null;
             long sequence = positive(root.get("sequence"));
@@ -144,7 +192,13 @@ final class TelemetryTracker {
                 if (!(value instanceof Map<?, ?>)) return null;
                 @SuppressWarnings("unchecked")
                 Map<String, Object> connection = (Map<String, Object>) value;
-                if (!connection.keySet().equals(CONNECTION_FIELDS)) return null;
+                if (!connection.keySet().containsAll(REQUIRED_CONNECTION_FIELDS)) return null;
+                for (String key : connection.keySet()) {
+                    if (!REQUIRED_CONNECTION_FIELDS.contains(key)
+                            && !OPTIONAL_CONNECTION_FIELDS.contains(key)) {
+                        return null;
+                    }
+                }
                 long id = positive(connection.get("id"));
                 if (!ids.add(id)) return null;
                 Object congestionValue = connection.get("congestion");
@@ -156,13 +210,27 @@ final class TelemetryTracker {
                 // Only the local Brutal sender has a fixed target. BBR/Reno
                 // must never be presented as a configured rate.
                 if ("brutal".equals(congestion) ? txTarget <= 0 : txTarget != 0) return null;
+                // New optional fields are advisory. A malformed value is treated as absent so an
+                // older or newer peer cannot take the whole telemetry frame down.
+                Compression compression = optionalCompression(connection.get("compression"));
                 samples.add(new Sample(
                         id,
                         congestion,
                         txTarget,
                         nonNegative(connection.get("smoothedRttNanos")),
                         nonNegative(connection.get("bytesSent")),
-                        nonNegative(connection.get("bytesReceived"))));
+                        nonNegative(connection.get("bytesReceived")),
+                        compression.details(),
+                        compression.streams(),
+                        optionalNonNegative(connection.get("rttP95Nanos")),
+                        compression.txPlaintextBytes(),
+                        compression.txFramedBytes(),
+                        compression.rxPlaintextBytes(),
+                        compression.rxFramedBytes(),
+                        compression.txCodecP95Nanos(),
+                        compression.rxCodecP95Nanos(),
+                        compression.txCodecSamples(),
+                        compression.rxCodecSamples()));
             }
             return new Frame(sequence, elapsed, truncated, List.copyOf(samples));
         } catch (RuntimeException invalid) {
@@ -218,10 +286,24 @@ final class TelemetryTracker {
                 received = (sample.bytesReceived() - prior.bytesReceived())
                         * 1_000_000_000.0 / elapsedDelta;
             }
+            TelemetrySnapshot.Connection.Compression compression = sample.compression() == null
+                    ? null
+                    : new TelemetrySnapshot.Connection.Compression(
+                            sample.compression().algorithm(),
+                            sample.compression().preset(),
+                            sample.streams(),
+                            sample.txPlaintextBytes(),
+                            sample.txFramedBytes(),
+                            sample.rxPlaintextBytes(),
+                            sample.rxFramedBytes(),
+                            sample.txCodecP95Nanos(),
+                            sample.rxCodecP95Nanos(),
+                            sample.txCodecSamples(),
+                            sample.rxCodecSamples());
             connections.put(sample.id(), new TelemetrySnapshot.Connection(
                     sample.id(), sample.congestion(), sample.txTargetBytesPerSecond(),
                     sample.smoothedRttNanos(), sample.bytesSent(), sample.bytesReceived(),
-                    rates, sent, received));
+                    rates, sent, received, compression, sample.rttP95Nanos()));
             // A decrease is not a rate; the current values become the new baseline.
             next.put(sample.id(), new Counters(sample.bytesSent(), sample.bytesReceived()));
         }
@@ -308,6 +390,15 @@ final class TelemetryTracker {
 
     private static long nonNegative(Object value) {
         return number(value, false);
+    }
+
+    private static long optionalNonNegative(Object value) {
+        if (value == null) return 0;
+        try {
+            return nonNegative(value);
+        } catch (RuntimeException invalid) {
+            return 0;
+        }
     }
 
     private static long number(Object value, boolean positive) {

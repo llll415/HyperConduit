@@ -43,6 +43,10 @@ public final class TunnelService {
         values.put("token", config.serverToken);
         values.put("bridgeToken", bridgeToken);
         values.put("disableBrutal", config.disableBrutal);
+        // Host-only: the listening side decides the algorithm and preset for both directions.
+        values.put("compressionAlgorithm", config.compressionAlgorithm);
+        values.put("compressionPreset", config.compressionPreset);
+        values.put("compressionMinBytes", config.compressionMinBytes);
         values.put("proxyProtocolV2", config.proxyProtocolV2);
         values.put("proxyProtocolTrustedSources", config.proxyProtocolTrustedSources);
         // Snapshot of the public TCP listener at start; the sidecar never re-reads it.

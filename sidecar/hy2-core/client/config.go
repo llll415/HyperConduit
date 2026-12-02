@@ -1,14 +1,17 @@
 package client
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"io"
 	"net"
 	"time"
 
 	"github.com/apernet/hysteria/core/v2/errors"
 	"github.com/apernet/hysteria/core/v2/internal/congestion"
 	"github.com/apernet/hysteria/core/v2/internal/pmtud"
+	"github.com/apernet/hysteria/core/v2/observe"
 )
 
 const (
@@ -27,6 +30,14 @@ type Config struct {
 	CongestionConfig CongestionConfig
 	BandwidthConfig  BandwidthConfig
 	FastOpen         bool
+	// StreamWrapper optionally wraps each TCP proxy stream after the request
+	// has been written and before the response is read. Returning (nil, nil)
+	// leaves the stream unchanged. Setting this field also declares the
+	// supported compression algorithms in the authenticated request, so a host
+	// that requires compression can accept the client. It is not supported
+	// together with FastOpen, because the response must be consumed before the
+	// wrapper is used.
+	StreamWrapper func(ctx context.Context, stream io.ReadWriteCloser, info observe.StreamContext) (io.ReadWriteCloser, error)
 
 	filled bool // whether the fields have been verified and filled
 }
@@ -84,6 +95,9 @@ func (c *Config) verifyAndFill() error {
 		if err != nil {
 			return errors.ConfigError{Field: "CongestionConfig.BBRProfile", Reason: err.Error()}
 		}
+	}
+	if c.FastOpen && c.StreamWrapper != nil {
+		return errors.ConfigError{Field: "StreamWrapper", Reason: "is not supported with FastOpen"}
 	}
 
 	c.filled = true

@@ -133,6 +133,9 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
   "congestion": "bbr",
   "disableBrutal": false,
   "disableVanillaTcp": false,
+  "compressionAlgorithm": "none",
+  "compressionPreset": "fast",
+  "compressionMinBytes": 64,
   "clientToken": "",
   "serverToken": "",
   "connectTimeoutMs": 5000,
@@ -149,13 +152,25 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
 | `congestion` | 不使用 Brutal 时的拥塞控制：`bbr` 或 `reno`。 |
 | `disableBrutal` | 仅主机生效：双方都不使用 Brutal。 |
 | `disableVanillaTcp` | 仅主机生效：仅隧道模式。 |
+| `compressionAlgorithm` | 仅主机生效：`none`（默认关闭）、`zstd`、`lz4`、`s2`、`lzma2`、`brotli` 或 `kanzi`。后四种是实验性算法。 |
+| `compressionPreset` | 仅主机生效：上下行使用同一预设。可用值见下表。 |
+| `compressionMinBytes` | 仅主机生效：小于此大小的隧道数据块不尝试压缩。范围 `0–65536` 字节，默认 `64`；`0` 表示不按大小跳过。 |
 | `clientToken` / `serverToken` | 可选的访问口令。 |
 | `connectTimeoutMs` | 建立隧道、连接后端的超时，`100–120000` 毫秒。 |
 | `maxConnections` | 隧道连接数上限，`1–4096`。 |
 | `proxyProtocolV2` | 主机是否接收 Proxy Protocol v2，默认关闭，重启隧道程序后生效。 |
 | `proxyProtocolTrustedSources` | 可信转发端的 IP/CIDR 数组，最多 128 条；开启接收支持时不能为空。 |
 
-读取很严格：不接受注释、重复或未知字段、错误的类型或非整数的数字。文件无效时 Mod 启动阶段就会报错，而不是悄悄使用默认值。设置界面里未填的数值会回到默认值。
+压缩配置在重启隧道后生效，只影响通过 HC 隧道连接的玩家。手动指定算法时，将 `compressionPreset` 一并设为对应的档位：
+
+| `compressionAlgorithm` | `compressionPreset` | 默认预设 |
+| --- | --- | --- |
+| `zstd` | `fast`、`balanced`、`better`、`best` | `fast` |
+| `lz4` | `fast`、`hc1`–`hc9` | `fast` |
+| `s2`（实验性） | `fast`、`better`、`best` | `fast` |
+| `lzma2`（实验性） | `fast`、`better`。`better` 处理重复数据时，单块编码可能耗时数秒。 | `fast` |
+| `brotli`（实验性） | `q0`–`q11` | `q5` |
+| `kanzi`（实验性） | `l0`–`l9`。`l0` 不压缩；`l8`、`l9` 的内存分配开销较高。 | `l3` |
 
 ## 口令与身份信任
 
@@ -201,6 +216,7 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
 
 - 控制器名称（`BBR` / `RENO` / `BRUTAL`）是**本端实际使用的发送控制器**。
 - RTT 和速率来自本端的 QUIC 统计。速率包含重传和协议开销，不含外层 UDP/IP 报头。
+- `编解码 P95` 是本端隧道程序的编码/解码耗时，只统计算法本身，不含流 IO、帧头和协商开销；`本端压缩` 对应发送方向，`本端解压` 对应接收方向。P95 取最近窗口样本的第 95 百分位，样本不足或旧版隧道程序未上报时显示“采样中”。关闭压缩时不显示该项；命令输出附带保留的样本数，F3 为节省高度不显示样本数。
 - 第一行来自隧道程序的实际运行配置，不是磁盘中尚未应用的设置。
 - 总计行的"本地"是指单人世界或局域网房主自身的内存连接（MemoryConnection），不经过网络。单人世界的 `F3` 显示的是内置服务端的状态。
 

@@ -2,9 +2,11 @@ package io.hyperconduit.neoforge.command;
 
 import com.mojang.brigadier.Command;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import io.hyperconduit.mod.bridge.CompressionText;
 import io.hyperconduit.mod.bridge.ServerTunnelController;
 import io.hyperconduit.mod.bridge.TunnelService;
 import io.hyperconduit.mod.probe.TunnelListenerState;
+import io.hyperconduit.sidecar.CompressionDetails;
 import io.hyperconduit.sidecar.ProcessStatus;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
@@ -49,7 +51,17 @@ public final class TunnelProcessCommands {
             send(source, "CPU：" + (status.cpuPercent() == null ? (process.processStatusPending() ? "采样中" : "不可用")
                     : String.format(Locale.ROOT, "%.1f%%", status.cpuPercent())));
             var running = controller.runningConfig();
-            if (running != null) send(source, "Proxy Protocol v2 接收支持：" + (running.proxyProtocolV2 ? "开启" : "关闭"));
+            if (running != null) {
+                send(source, CompressionText.describe(running.compressionAlgorithm,
+                        running.compressionPreset));
+                CompressionDetails runningCompression = CompressionDetails.of(
+                        running.compressionAlgorithm, running.compressionPreset);
+                if (runningCompression != null && runningCompression.enabled()) {
+                    send(source, "最小压缩块大小：" + (running.compressionMinBytes == 0
+                            ? "不限" : running.compressionMinBytes + " 字节"));
+                }
+                send(source, "Proxy Protocol v2 接收支持：" + (running.proxyProtocolV2 ? "开启" : "关闭"));
+            }
             return Command.SINGLE_SUCCESS;
         });
     }

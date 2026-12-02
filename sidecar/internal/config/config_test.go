@@ -940,3 +940,199 @@ func with(cfg Config, mutate func(*Config)) Config {
 	mutate(&cfg)
 	return cfg
 }
+
+func TestNormalizeCompressionDefaults(t *testing.T) {
+	client := normalizeOK(t, Config{Server: "example.com:443"}, ModeClient)
+	if client.CompressionAlgorithm != "none" || client.CompressionPreset != "" {
+		t.Fatalf("client compression = %q/%q, want none/empty",
+			client.CompressionAlgorithm, client.CompressionPreset)
+	}
+
+	server := normalizeOK(t, Config{
+		Target:   "example.com:25565",
+		CertFile: "cert.pem",
+		KeyFile:  "key.pem",
+	}, ModeServer)
+	if server.CompressionAlgorithm != "none" || server.CompressionPreset != "" {
+		t.Fatalf("server compression = %q/%q, want none/empty",
+			server.CompressionAlgorithm, server.CompressionPreset)
+	}
+}
+
+func TestNormalizeCompressionValues(t *testing.T) {
+	tests := []struct {
+		name       string
+		algorithm  string
+		preset     string
+		wantAlg    string
+		wantPreset string
+	}{
+		{name: "zstd default preset", algorithm: "zstd", wantAlg: "zstd", wantPreset: "balanced"},
+		{name: "zstd fast", algorithm: "zstd", preset: "fast", wantAlg: "zstd", wantPreset: "fast"},
+		{name: "zstd balanced", algorithm: "zstd", preset: "balanced", wantAlg: "zstd", wantPreset: "balanced"},
+		{name: "zstd better", algorithm: "zstd", preset: "better", wantAlg: "zstd", wantPreset: "better"},
+		{name: "zstd best", algorithm: "zstd", preset: "best", wantAlg: "zstd", wantPreset: "best"},
+		{name: "lz4 default preset", algorithm: "lz4", wantAlg: "lz4", wantPreset: "fast"},
+		{name: "lz4 hc9", algorithm: "lz4", preset: "hc9", wantAlg: "lz4", wantPreset: "hc9"},
+		{name: "s2 default preset", algorithm: "s2", wantAlg: "s2", wantPreset: "fast"},
+		{name: "s2 better", algorithm: "s2", preset: "better", wantAlg: "s2", wantPreset: "better"},
+		{name: "lzma2 default preset", algorithm: "lzma2", wantAlg: "lzma2", wantPreset: "fast"},
+		{name: "lzma2 better", algorithm: "lzma2", preset: "better", wantAlg: "lzma2", wantPreset: "better"},
+		{name: "brotli default preset", algorithm: "brotli", wantAlg: "brotli", wantPreset: "q5"},
+		{name: "brotli q0", algorithm: "brotli", preset: "q0", wantAlg: "brotli", wantPreset: "q0"},
+		{name: "brotli q11", algorithm: "brotli", preset: "q11", wantAlg: "brotli", wantPreset: "q11"},
+		{name: "kanzi default preset", algorithm: "kanzi", wantAlg: "kanzi", wantPreset: "l3"},
+		{name: "kanzi l0", algorithm: "kanzi", preset: "l0", wantAlg: "kanzi", wantPreset: "l0"},
+		{name: "kanzi l9", algorithm: "kanzi", preset: "l9", wantAlg: "kanzi", wantPreset: "l9"},
+		{name: "none drops preset", algorithm: "none", preset: "best", wantAlg: "none", wantPreset: ""},
+		{name: "empty algorithm drops preset", preset: "best", wantAlg: "none", wantPreset: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Client mode accepts the host-only fields but never acts on them.
+			got := normalizeOK(t, Config{
+				Server:               "example.com:443",
+				CompressionAlgorithm: tt.algorithm,
+				CompressionPreset:    tt.preset,
+			}, ModeClient)
+			if got.CompressionAlgorithm != tt.wantAlg || got.CompressionPreset != tt.wantPreset {
+				t.Fatalf("compression = %q/%q, want %q/%q",
+					got.CompressionAlgorithm, got.CompressionPreset, tt.wantAlg, tt.wantPreset)
+			}
+
+			server := normalizeOK(t, Config{
+				Target:               "example.com:25565",
+				CertFile:             "cert.pem",
+				KeyFile:              "key.pem",
+				CompressionAlgorithm: tt.algorithm,
+				CompressionPreset:    tt.preset,
+			}, ModeServer)
+			if server.CompressionAlgorithm != tt.wantAlg || server.CompressionPreset != tt.wantPreset {
+				t.Fatalf("server compression = %q/%q, want %q/%q",
+					server.CompressionAlgorithm, server.CompressionPreset, tt.wantAlg, tt.wantPreset)
+			}
+			if decision := server.CompressionDecision(); decision.Algorithm != tt.wantAlg || decision.Preset != tt.wantPreset {
+				t.Fatalf("CompressionDecision = %+v, want %q/%q", decision, tt.wantAlg, tt.wantPreset)
+			}
+		})
+	}
+}
+
+func TestNormalizeCompressionRejectsInvalid(t *testing.T) {
+	tests := []struct {
+		name      string
+		algorithm string
+		preset    string
+	}{
+		{name: "unknown algorithm", algorithm: "openzl"},
+		{name: "unknown preset", algorithm: "zstd", preset: "turbo"},
+		{name: "preset with unknown algorithm", algorithm: "gzip", preset: "fast"},
+		{name: "lz4 balanced", algorithm: "lz4", preset: "balanced"},
+		{name: "s2 balanced", algorithm: "s2", preset: "balanced"},
+		{name: "lzma2 balanced", algorithm: "lzma2", preset: "balanced"},
+		{name: "lzma2 best", algorithm: "lzma2", preset: "best"},
+		{name: "kanzi l10", algorithm: "kanzi", preset: "l10"},
+		{name: "kanzi fast", algorithm: "kanzi", preset: "fast"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := (Config{
+				Server:               "example.com:443",
+				CompressionAlgorithm: tt.algorithm,
+				CompressionPreset:    tt.preset,
+			}).Normalize(ModeClient)
+			if err == nil {
+				t.Fatal("Normalize accepted an invalid compression value")
+			}
+			if !strings.Contains(err.Error(), "compressionAlgorithm") {
+				t.Fatalf("error %q does not name the compression fields", err)
+			}
+		})
+	}
+
+	path := writeConfigFile(t, `{"server":"example.com:443","compressionAlgorithm":"openzl"}`)
+	if _, err := Load(path, ModeClient); err == nil {
+		t.Fatal("Load accepted an unknown compression algorithm")
+	}
+}
+
+func TestNormalizeCompressionMinBytes(t *testing.T) {
+	base := Config{
+		Target:   "example.com:25565",
+		CertFile: "cert.pem",
+		KeyFile:  "key.pem",
+	}
+
+	// An absent field keeps the historical 64-byte threshold.
+	server := normalizeOK(t, base, ModeServer)
+	if server.CompressionMinBytes != 64 {
+		t.Fatalf("default compressionMinBytes = %d, want 64", server.CompressionMinBytes)
+	}
+
+	// Explicit values, including zero and the upper bound, are preserved.
+	for _, value := range []int{0, 128, 65536} {
+		server := normalizeOK(t, with(base, func(c *Config) {
+			c.CompressionAlgorithm = "zstd"
+			c.CompressionMinBytes = value
+			c.CompressionMinBytesSet = true
+		}), ModeServer)
+		if server.CompressionMinBytes != value {
+			t.Fatalf("compressionMinBytes = %d, want %d", server.CompressionMinBytes, value)
+		}
+	}
+
+	// Client mode accepts the host-only field but does not act on it.
+	client := normalizeOK(t, Config{Server: "example.com:443", CompressionMinBytes: 128}, ModeClient)
+	if client.CompressionMinBytes != 128 {
+		t.Fatalf("client compressionMinBytes = %d, want 128", client.CompressionMinBytes)
+	}
+
+	for _, value := range []int{-1, 65537} {
+		_, err := with(base, func(c *Config) { c.CompressionMinBytes = value }).Normalize(ModeServer)
+		if err == nil {
+			t.Fatalf("Normalize accepted compressionMinBytes=%d", value)
+		}
+		if !strings.Contains(err.Error(), "compressionMinBytes") {
+			t.Fatalf("error %q does not name compressionMinBytes", err)
+		}
+	}
+}
+
+func TestLoadCompressionMinBytesPreservesExplicitZero(t *testing.T) {
+	// Zero means "never skip by size", so it must survive Load and a second
+	// Normalize instead of being replaced by the absent-field default.
+	cfg, err := Load(writeConfigFile(t, `{
+		"target":"example.com:25565",
+		"certFile":"cert.pem",
+		"keyFile":"key.pem",
+		"compressionAlgorithm":"zstd",
+		"compressionPreset":"fast",
+		"compressionMinBytes":0
+	}`), ModeServer)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.CompressionMinBytes != 0 {
+		t.Fatalf("compressionMinBytes = %d, want explicit 0", cfg.CompressionMinBytes)
+	}
+	normalized, err := cfg.Normalize(ModeServer)
+	if err != nil {
+		t.Fatalf("Normalize after Load: %v", err)
+	}
+	if normalized.CompressionMinBytes != 0 {
+		t.Fatalf("normalized compressionMinBytes = %d, want 0", normalized.CompressionMinBytes)
+	}
+
+	// Absent key still defaults to 64.
+	cfg, err = Load(writeConfigFile(t, `{
+		"target":"example.com:25565",
+		"certFile":"cert.pem",
+		"keyFile":"key.pem"
+	}`), ModeServer)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.CompressionMinBytes != 64 {
+		t.Fatalf("absent compressionMinBytes = %d, want 64", cfg.CompressionMinBytes)
+	}
+}

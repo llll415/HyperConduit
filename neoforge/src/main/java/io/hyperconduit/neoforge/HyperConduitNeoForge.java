@@ -1,9 +1,12 @@
 package io.hyperconduit.neoforge;
 
 import io.hyperconduit.mod.config.ConfigHolder;
+import io.hyperconduit.mod.config.ConfigErrorText;
 import io.hyperconduit.mod.config.HyperConduitConfig;
 import net.neoforged.fml.common.Mod;
+import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.loading.FMLPaths;
+import org.apache.maven.artifact.versioning.DefaultArtifactVersion;
 
 import java.nio.file.Path;
 
@@ -18,14 +21,15 @@ import java.nio.file.Path;
 @Mod("hyperconduit")
 public final class HyperConduitNeoForge {
 
-    public HyperConduitNeoForge() {
+    public HyperConduitNeoForge(ModContainer container) {
         Path configDir = FMLPaths.CONFIGDIR.get();
-        // Only the directory is registered; ConfigHolder reads the file at each operation boundary
-        // instead of keeping a process-wide snapshot that could go stale after an external edit.
-        ConfigHolder.install(configDir);
-        HyperConduitConfig config = ConfigHolder.get();
-        if (config == null) {
-            throw new IllegalStateException("HyperConduit config directory is not installed");
+        var version = container.getModInfo().getVersion();
+        HyperConduitConfig config;
+        try {
+            config = ConfigHolder.initialize(configDir, version.toString(),
+                    stored -> version.compareTo(new DefaultArtifactVersion(stored)) < 0);
+        } catch (IllegalStateException failure) {
+            throw new IllegalStateException(ConfigErrorText.describe(failure));
         }
         System.out.println("[HyperConduit] config: " + config);
         if (!config.enabled) {

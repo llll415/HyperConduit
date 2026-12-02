@@ -143,6 +143,14 @@ public final class ProbeFixture {
                 emitReady();
                 serve("capabilityWrongEnabled", marker);
             }
+            case "lz4Capability" -> {
+                emitReady();
+                serve("lz4Capability", marker);
+            }
+            case "kanziCapability" -> {
+                emitReady();
+                serve("kanziCapability", marker);
+            }
             case "duplicateResultField" -> {
                 emitReady();
                 serve("duplicateResultField", marker);
@@ -234,6 +242,14 @@ public final class ProbeFixture {
                 case "capabilityWrongEnabled" -> emitRaw("{\"version\":1,\"event\":\"result\",\"id\":"
                         + id + ",\"state\":\"enabled\",\"capability\":{\"protocol\":2,\"enabled\":false,"
                         + "\"tcpAllowed\":true,\"disableBrutal\":false,\"tokenRequired\":true}}");
+                case "lz4Capability" -> emitRaw("{\"version\":1,\"event\":\"result\",\"id\":"
+                        + id + ",\"state\":\"enabled\",\"capability\":{\"protocol\":2,\"enabled\":true,"
+                        + "\"tcpAllowed\":true,\"disableBrutal\":false,\"tokenRequired\":true,"
+                        + "\"compressionAlgorithm\":\"lz4\",\"compressionPreset\":\"hc9\"}}");
+                case "kanziCapability" -> emitRaw("{\"version\":1,\"event\":\"result\",\"id\":"
+                        + id + ",\"state\":\"enabled\",\"capability\":{\"protocol\":2,\"enabled\":true,"
+                        + "\"tcpAllowed\":true,\"disableBrutal\":false,\"tokenRequired\":true,"
+                        + "\"compressionAlgorithm\":\"kanzi\",\"compressionPreset\":\"l3\"}}");
                 case "duplicateResultField" -> emitRaw("{\"version\":1,\"event\":\"result\",\"id\":"
                         + id + ",\"state\":\"enabled\",\"state\":\"disabled\"}");
                 case "unknownResultField" -> emitRaw("{\"version\":1,\"event\":\"result\",\"id\":"
@@ -277,7 +293,13 @@ public final class ProbeFixture {
         if ("enabled".equals(state) || "disabled".equals(state)) {
             json.append(",\"capability\":{\"protocol\":2,\"enabled\":")
                     .append("enabled".equals(state))
-                    .append(",\"tcpAllowed\":true,\"disableBrutal\":false,\"tokenRequired\":true}");
+                    .append(",\"tcpAllowed\":true,\"disableBrutal\":false,\"tokenRequired\":true");
+            if ("enabled".equals(state)) {
+                json.append(",\"compressionAlgorithm\":\"zstd\",\"compressionPreset\":\"fast\"");
+            } else {
+                json.append(",\"compressionAlgorithm\":\"none\"");
+            }
+            json.append('}');
         }
         json.append('}');
         emit(json.toString());

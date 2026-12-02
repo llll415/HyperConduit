@@ -12,7 +12,7 @@ func TestTelemetryDropsUnrepresentableConnectionIdentity(t *testing.T) {
 	for _, id := range []uint64{0, 1, math.MaxUint64} {
 		snapshots = append(snapshots, observe.Snapshot{ID: id, State: "established", Congestion: observe.Congestion{Type: "bbr"}})
 	}
-	frame := buildTelemetry(1, 1, snapshots)
+	frame := buildTelemetry(1, 1, snapshots, nil, nil)
 	if len(frame.Connections) != 1 || frame.Connections[0].ID != 1 {
 		t.Fatal("telemetry must preserve exact, representable connection identities")
 	}

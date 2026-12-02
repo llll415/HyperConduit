@@ -44,11 +44,15 @@ public final class ConfigErrorText {
             case "config_unavailable" -> GENERIC;
             case "config_invalid", "config_duplicate_field", "config_unknown_field" -> INVALID;
             case "config_too_large" -> TOO_LARGE;
+            case "config_newer_version" -> "[HyperConduit] 配置文件由更新版本写入，请使用对应版本的 HyperConduit。";
             case "config_conflict" -> CONFLICT;
             case "config_write", "config_atomic_replace_unavailable" -> WRITE;
-            case "config_up_mbps", "config_down_mbps", "config_congestion", "config_client_token",
-                    "config_server_token", "config_connect_timeout", "config_max_connections",
-                    "config_proxy_protocol_source", "config_proxy_protocol_sources_required",
+            case "config_up_mbps", "config_down_mbps", "config_congestion",
+                    "config_compression_algorithm", "config_compression_preset",
+                    "config_compression_min_bytes",
+                    "config_client_token", "config_server_token", "config_connect_timeout",
+                    "config_max_connections", "config_proxy_protocol_source",
+                    "config_proxy_protocol_sources_required",
                     "config_proxy_protocol_sources_limit" -> VALUE;
             default -> GENERIC;
         };

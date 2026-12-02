@@ -19,6 +19,11 @@ import java.util.concurrent.TimeUnit;
 
 /** Gates a dedicated private TCP listener before installing Minecraft's pipeline. */
 public final class BridgeInitializer extends ChannelInitializer<Channel> {
+    /** The original four fields plus the optional negotiated compression pair. */
+    private static final Set<String> METADATA_KEYS = Set.of(
+            "token", "peer", "connectionId", "streamId",
+            "compressionAlgorithm", "compressionPreset");
+
     private final String token;
     private final ChannelHandler minecraftInitializer;
 
@@ -56,7 +61,7 @@ public final class BridgeInitializer extends ChannelInitializer<Channel> {
                 reader.beginObject();
                 while (reader.hasNext()) {
                     String key = reader.nextName();
-                    if (meta.has(key) || !Set.of("token", "peer", "connectionId", "streamId").contains(key)) { ctx.close(); return; }
+                    if (meta.has(key) || !METADATA_KEYS.contains(key)) { ctx.close(); return; }
                     if (key.equals("connectionId") || key.equals("streamId")) {
                         if (reader.peek() != JsonToken.NUMBER) { ctx.close(); return; }
                         meta.addProperty(key, Long.parseLong(reader.nextString()));
@@ -66,7 +71,9 @@ public final class BridgeInitializer extends ChannelInitializer<Channel> {
                     }
                 }
                 reader.endObject();
-                if (reader.peek() != JsonToken.END_DOCUMENT || meta.size() != 4) { ctx.close(); return; }
+                if (reader.peek() != JsonToken.END_DOCUMENT
+                        || !meta.has("token") || !meta.has("peer")
+                        || !meta.has("connectionId") || !meta.has("streamId")) { ctx.close(); return; }
                 String supplied = meta.get("token").getAsString();
                 if (!supplied.matches("[0-9a-f]{64}") || !MessageDigest.isEqual(token.getBytes(StandardCharsets.US_ASCII), supplied.getBytes(StandardCharsets.US_ASCII))) {
                     ctx.close(); return;
@@ -90,10 +97,22 @@ public final class BridgeInitializer extends ChannelInitializer<Channel> {
                 long connectionId = meta.get("connectionId").getAsLong();
                 long streamId = meta.get("streamId").getAsLong();
                 if (port < 1 || port > 65535 || connectionId <= 0 || streamId < 0) { ctx.close(); return; }
+                // Optional: only a complete, usable pair for a supported compressed algorithm
+                // (zstd, lz4, s2, lzma2, brotli or kanzi) enables the vanilla-compression bypass. A missing,
+                // partial or unknown declaration behaves exactly like an older sidecar and
+                // leaves the channel on the normal Minecraft path.
+                CompressionDetails compression = null;
+                if (meta.has("compressionAlgorithm") && meta.has("compressionPreset")) {
+                    compression = CompressionDetails.of(
+                            meta.get("compressionAlgorithm").getAsString(),
+                            meta.get("compressionPreset").getAsString());
+                    if (compression != null && !compression.enabled()) compression = null;
+                }
                 ctx.channel().attr(TunnelAttributes.PEER).set(new InetSocketAddress(ip, port));
                 ctx.channel().attr(TunnelAttributes.TUNNEL).set(true);
                 ctx.channel().attr(TunnelAttributes.CONNECTION_ID).set(connectionId);
                 ctx.channel().attr(TunnelAttributes.STREAM_ID).set(streamId);
+                if (compression != null) ctx.channel().attr(TunnelAttributes.COMPRESSION).set(compression);
                 in.skipBytes((int) size + 12);
                 accepted = true;
                 if (timeout != null) timeout.cancel(false);

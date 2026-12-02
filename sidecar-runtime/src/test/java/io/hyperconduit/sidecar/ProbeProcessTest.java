@@ -67,16 +67,55 @@ class ProbeProcessTest {
             assertTrue(enabled.capability().tcpAllowed());
             assertFalse(enabled.capability().disableBrutal());
             assertTrue(enabled.capability().tokenRequired());
+            assertNotNull(enabled.compression());
+            assertEquals("zstd", enabled.compression().algorithm());
+            assertEquals("fast", enabled.compression().preset());
 
             ProbeProcess.Details disabled = process.probeDetails(server(1002)).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
             assertEquals("disabled", disabled.state());
             assertNotNull(disabled.capability());
             assertFalse(disabled.capability().enabled());
+            assertNotNull(disabled.compression());
+            assertFalse(disabled.compression().enabled());
 
             ProbeProcess.Details unknown = process.probeDetails(server(1004)).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
             assertEquals("unknown", unknown.state());
             assertNull(unknown.capability(), "unknown must never expose policy");
             assertFalse(unknown.declared());
+        } finally {
+            closeQuietly(process);
+        }
+    }
+
+    @Test
+    void probeDetailsCarriesLz4Preset(@TempDir Path workingDirectory) throws Exception {
+        ProbeProcess process = start(workingDirectory, "lz4Capability");
+        try {
+            process.ready().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            ProbeProcess.Details details = process.probeDetails(server(1001))
+                    .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            assertEquals("enabled", details.state());
+            assertNotNull(details.compression());
+            assertEquals("lz4", details.compression().algorithm());
+            assertEquals("hc9", details.compression().preset());
+            assertTrue(details.compression().enabled());
+        } finally {
+            closeQuietly(process);
+        }
+    }
+
+    @Test
+    void probeDetailsCarriesKanziPreset(@TempDir Path workingDirectory) throws Exception {
+        ProbeProcess process = start(workingDirectory, "kanziCapability");
+        try {
+            process.ready().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            ProbeProcess.Details details = process.probeDetails(server(1001))
+                    .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            assertEquals("enabled", details.state());
+            assertNotNull(details.compression());
+            assertEquals("kanzi", details.compression().algorithm());
+            assertEquals("l3", details.compression().preset());
+            assertTrue(details.compression().enabled());
         } finally {
             closeQuietly(process);
         }

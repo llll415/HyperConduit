@@ -62,7 +62,7 @@ func TestBuildTelemetryFiltersAndSorts(t *testing.T) {
 		{ID: 1, State: "established", Congestion: observe.Congestion{Type: "brutal", TxBytesPerSecond: 123}},
 		{ID: 4, State: "established", Congestion: observe.Congestion{Type: "unknown"}},
 	}
-	event := buildTelemetry(3, 4, snapshots)
+	event := buildTelemetry(3, 4, snapshots, nil, nil)
 	if event.Version != 1 || event.Event != "stats" || event.Sequence != 3 || event.ElapsedNanos != 4 {
 		t.Fatalf("unexpected header: %+v", event)
 	}
@@ -97,7 +97,7 @@ func TestBuildTelemetryBoundsConnections(t *testing.T) {
 			BytesReceived:    math.MaxUint64,
 		}
 	}
-	event := buildTelemetry(7, 8, snapshots)
+	event := buildTelemetry(7, 8, snapshots, nil, nil)
 	if !event.Truncated {
 		t.Fatal("expected truncated stats")
 	}
@@ -112,6 +112,53 @@ func TestBuildTelemetryBoundsConnections(t *testing.T) {
 	first := event.Connections[0]
 	if first.TxTargetBytesPerSecond != math.MaxInt64 || first.BytesSent != math.MaxInt64 || first.BytesReceived != math.MaxInt64 {
 		t.Fatalf("counters were not bounded to signed range: %+v", first)
+	}
+	line, err := encodeTelemetry(event)
+	if err != nil {
+		t.Fatalf("encodeTelemetry: %v", err)
+	}
+	if len(line) > telemetryMaxLineBytes {
+		t.Fatalf("stats line is %d bytes, limit %d", len(line), telemetryMaxLineBytes)
+	}
+	assertStatsSchema(t, line)
+}
+
+// TestEncodeTelemetryBoundsCodecHeavyLine pins the shared 64 KiB line cap with
+// the largest bounded payload: 128 connections that all carry a compression
+// object including the codec latency fields and maximum-width numbers.
+func TestEncodeTelemetryBoundsCodecHeavyLine(t *testing.T) {
+	connections := make([]telemetryConnection, telemetryMaxConnections)
+	for i := range connections {
+		connections[i] = telemetryConnection{
+			ID:                     uint64(i + 1),
+			Congestion:             "brutal",
+			TxTargetBytesPerSecond: math.MaxUint64,
+			SmoothedRTTNanos:       math.MaxInt64,
+			BytesSent:              math.MaxUint64,
+			BytesReceived:          math.MaxUint64,
+			Compression: &tunnel.CompressionSnapshot{
+				Algorithm:        "brotli",
+				Preset:           "q11",
+				Streams:          1 << 30,
+				TxPlaintextBytes: math.MaxUint64,
+				TxFramedBytes:    math.MaxUint64,
+				RxPlaintextBytes: math.MaxUint64,
+				RxFramedBytes:    math.MaxUint64,
+				TxCodecP95Nanos:  math.MaxInt64,
+				RxCodecP95Nanos:  math.MaxInt64,
+				TxCodecSamples:   128,
+				RxCodecSamples:   128,
+			},
+			RttP95Nanos: math.MaxInt64,
+			RttSamples:  60,
+		}
+	}
+	event := telemetryStats{
+		Version:      1,
+		Event:        "stats",
+		Sequence:     1,
+		ElapsedNanos: 1,
+		Connections:  connections,
 	}
 	line, err := encodeTelemetry(event)
 	if err != nil {
@@ -156,7 +203,48 @@ func assertStatsSchema(t *testing.T, line []byte) {
 		t.Fatalf("connections must be an array: %s: %v", line, err)
 	}
 	for _, connection := range connections {
-		assertExactKeys(t, connection, "id", "congestion", "txTargetBytesPerSecond", "smoothedRttNanos", "bytesSent", "bytesReceived")
+		for _, key := range []string{
+			"id", "congestion", "txTargetBytesPerSecond", "smoothedRttNanos",
+			"bytesSent", "bytesReceived", "rttP95Nanos", "rttSamples",
+		} {
+			if _, ok := connection[key]; !ok {
+				t.Fatalf("missing key %q in %v", key, keysOf(connection))
+			}
+		}
+		for key := range connection {
+			switch key {
+			case "id", "congestion", "txTargetBytesPerSecond", "smoothedRttNanos",
+				"bytesSent", "bytesReceived", "rttP95Nanos", "rttSamples", "compression":
+			default:
+				t.Fatalf("unexpected connection key %q in %v", key, keysOf(connection))
+			}
+		}
+		raw, ok := connection["compression"]
+		if !ok {
+			continue
+		}
+		var compression map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &compression); err != nil {
+			t.Fatalf("compression must be an object: %s: %v", raw, err)
+		}
+		for _, key := range []string{
+			"algorithm", "streams", "txPlaintextBytes", "txFramedBytes",
+			"rxPlaintextBytes", "rxFramedBytes",
+			"txCodecP95Nanos", "rxCodecP95Nanos", "txCodecSamples", "rxCodecSamples",
+		} {
+			if _, ok := compression[key]; !ok {
+				t.Fatalf("missing compression key %q in %v", key, keysOf(compression))
+			}
+		}
+		for key := range compression {
+			switch key {
+			case "algorithm", "preset", "streams", "txPlaintextBytes",
+				"txFramedBytes", "rxPlaintextBytes", "rxFramedBytes",
+				"txCodecP95Nanos", "rxCodecP95Nanos", "txCodecSamples", "rxCodecSamples":
+			default:
+				t.Fatalf("unexpected compression key %q in %v", key, keysOf(compression))
+			}
+		}
 	}
 }
 
@@ -453,4 +541,142 @@ func TestManagedObserveRealCongestionMatrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildTelemetryCompressionAndRttP95(t *testing.T) {
+	snapshots := []observe.Snapshot{
+		{ID: 1, State: "established", Congestion: observe.Congestion{Type: "bbr"}, LatestRTTNanos: 10_000_000},
+	}
+	compression := map[uint64]tunnel.CompressionSnapshot{
+		1: {
+			Algorithm:        "zstd",
+			Preset:           "fast",
+			Streams:          2,
+			TxPlaintextBytes: 1000,
+			TxFramedBytes:    400,
+			RxPlaintextBytes: 500,
+			RxFramedBytes:    200,
+			TxCodecP95Nanos:  1234,
+			RxCodecP95Nanos:  5678,
+			TxCodecSamples:   9,
+			RxCodecSamples:   10,
+		},
+	}
+	sampler := newRttSampler()
+	// LatestRTT is only appended when it changes, so vary it to create real
+	// observations.
+	for i := 0; i < rttMinSamples-1; i++ {
+		snapshots[0].LatestRTTNanos = int64(i+1) * 1_000_000
+		sampler.observe(snapshots)
+	}
+	event := buildTelemetry(1, 1, snapshots, compression, sampler)
+	if len(event.Connections) != 1 {
+		t.Fatalf("connections = %d, want 1", len(event.Connections))
+	}
+	connection := event.Connections[0]
+	if connection.Compression == nil || connection.Compression.Algorithm != "zstd" ||
+		connection.Compression.Preset != "fast" || connection.Compression.TxFramedBytes != 400 {
+		t.Fatalf("compression = %+v", connection.Compression)
+	}
+	if connection.Compression.TxCodecP95Nanos != 1234 || connection.Compression.RxCodecP95Nanos != 5678 ||
+		connection.Compression.TxCodecSamples != 9 || connection.Compression.RxCodecSamples != 10 {
+		t.Fatalf("codec compression = %+v", connection.Compression)
+	}
+	if connection.RttSamples != rttMinSamples-1 || connection.RttP95Nanos != 0 {
+		t.Fatalf("rtt below the sample floor = %d/%d, want 0/%d",
+			connection.RttP95Nanos, connection.RttSamples, rttMinSamples-1)
+	}
+
+	snapshots[0].LatestRTTNanos = int64(rttMinSamples) * 1_000_000
+	sampler.observe(snapshots)
+	event = buildTelemetry(2, 2, snapshots, compression, sampler)
+	connection = event.Connections[0]
+	if connection.RttSamples != rttMinSamples || connection.RttP95Nanos != 8_000_000 {
+		t.Fatalf("rtt = %d/%d, want 8000000/%d",
+			connection.RttP95Nanos, connection.RttSamples, rttMinSamples)
+	}
+
+	line, err := encodeTelemetry(event)
+	if err != nil {
+		t.Fatalf("encodeTelemetry: %v", err)
+	}
+	assertStatsSchema(t, line)
+	if !bytes.Contains(line, []byte(`"compression"`)) {
+		t.Fatalf("stats line does not carry compression: %s", line)
+	}
+}
+
+func TestRttSamplerWindowAndPruning(t *testing.T) {
+	sampler := newRttSampler()
+	snapshot := observe.Snapshot{ID: 9, State: "established", Congestion: observe.Congestion{Type: "bbr"}}
+	for i := 1; i <= rttWindowSamples+10; i++ {
+		snapshot.LatestRTTNanos = int64(i) * 1_000_000
+		sampler.observe([]observe.Snapshot{snapshot})
+	}
+	p95, samples := sampler.stats(9)
+	if samples != rttWindowSamples {
+		t.Fatalf("samples = %d, want %d", samples, rttWindowSamples)
+	}
+	// The window keeps the newest 60 values (11..70 ms); P95 is 67 ms.
+	if p95 != 67_000_000 {
+		t.Fatalf("p95 = %d, want 67000000", p95)
+	}
+	// A closed connection is forgotten.
+	sampler.observe(nil)
+	if _, samples := sampler.stats(9); samples != 0 {
+		t.Fatalf("closed connection retained %d samples", samples)
+	}
+}
+
+func TestRttSamplerDoesNotRepeatUnchangedLatestRTT(t *testing.T) {
+	sampler := newRttSampler()
+	snapshot := observe.Snapshot{
+		ID: 4, State: "established",
+		Congestion:     observe.Congestion{Type: "bbr"},
+		LatestRTTNanos: 5_000_000,
+	}
+	// An idle connection keeps reporting the same estimate. That is not a new
+	// measurement, so the window must not fill with duplicates.
+	for i := 0; i < rttWindowSamples*2; i++ {
+		sampler.observe([]observe.Snapshot{snapshot})
+	}
+	if _, samples := sampler.stats(4); samples != 1 {
+		t.Fatalf("unchanged LatestRTT produced %d samples, want 1", samples)
+	}
+	if p95, _ := sampler.stats(4); p95 != 0 {
+		t.Fatalf("p95 = %d below the sample floor, want 0", p95)
+	}
+
+	// A real change is a new observation.
+	snapshot.LatestRTTNanos = 6_000_000
+	sampler.observe([]observe.Snapshot{snapshot})
+	if _, samples := sampler.stats(4); samples != 2 {
+		t.Fatalf("changed LatestRTT produced %d samples, want 2", samples)
+	}
+}
+
+func TestRttSamplerExpiresIdleObservations(t *testing.T) {
+	sampler := newRttSampler()
+	start := time.Now()
+	snapshot := observe.Snapshot{ID: 1, State: "established", LatestRTTNanos: int64(time.Millisecond)}
+	sampler.observeAt([]observe.Snapshot{snapshot}, start)
+	sampler.observeAt([]observe.Snapshot{snapshot}, start.Add(time.Minute))
+	if _, samples := sampler.statsAt(1, start.Add(time.Minute)); samples != 0 {
+		t.Fatalf("stale RTT observations: got %d, want 0", samples)
+	}
+}
+
+func TestBuildTelemetryOmitsCompressionWhenAbsent(t *testing.T) {
+	snapshots := []observe.Snapshot{
+		{ID: 2, State: "established", Congestion: observe.Congestion{Type: "reno"}},
+	}
+	event := buildTelemetry(1, 1, snapshots, nil, nil)
+	line, err := encodeTelemetry(event)
+	if err != nil {
+		t.Fatalf("encodeTelemetry: %v", err)
+	}
+	if bytes.Contains(line, []byte(`"compression"`)) {
+		t.Fatalf("stats line invented compression: %s", line)
+	}
+	assertStatsSchema(t, line)
 }

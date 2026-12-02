@@ -90,7 +90,7 @@ public final class DiscoverySession implements AutoCloseable {
         ProbeProcess.Declaration capability = details.capability();
         if (capability == null) return CapabilityDetails.of(Capability.fromProbe(details.state()));
         return CapabilityDetails.fromProbe(details.state(), capability.tcpAllowed(),
-                capability.disableBrutal(), capability.tokenRequired());
+                capability.disableBrutal(), capability.tokenRequired(), details.compression());
     }
 
     @Override public void close() {

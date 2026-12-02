@@ -66,6 +66,9 @@ func NewServer(config *Config) (Server, error) {
 	if len(config.CapabilityResponse) > 0 {
 		config.CapabilityResponse = append([]byte(nil), config.CapabilityResponse...)
 	}
+	if len(config.CapabilityResponseLegacy) > 0 {
+		config.CapabilityResponseLegacy = append([]byte(nil), config.CapabilityResponseLegacy...)
+	}
 	tlsConfig := convertToStdTLSConfig(config)
 	quicConfig := &quic.Config{
 		InitialStreamReceiveWindow:     config.QUICConfig.InitialStreamReceiveWindow,
@@ -265,6 +268,12 @@ func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
 	}
 }
 
+// compressionMinBytesPtr returns the pointer form used by the auth response.
+// The pointer keeps an explicit zero distinguishable from an absent field.
+func compressionMinBytesPtr(value int) *int {
+	return &value
+}
+
 func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Capability discovery is intentionally readable before authentication. It
 	// only writes the fixed configured document: it never authenticates the
@@ -275,7 +284,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		h.handleCapability(w)
+		h.handleCapability(w, r)
 		return
 	}
 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
@@ -287,9 +296,12 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.authenticated.Load() {
 			// Already authenticated
 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
-				UDPEnabled: false,
-				Rx:         h.config.BandwidthConfig.MaxRx,
-				RxAuto:     h.config.IgnoreClientBandwidth,
+				UDPEnabled:           false,
+				Rx:                   h.config.BandwidthConfig.MaxRx,
+				RxAuto:               h.config.IgnoreClientBandwidth,
+				CompressionAlgorithm: h.config.CompressionAlgorithm,
+				CompressionPreset:    h.config.CompressionPreset,
+				CompressionMinBytes:  compressionMinBytesPtr(h.config.CompressionMinBytes),
 			})
 			w.WriteHeader(protocol.StatusAuthOK)
 			return
@@ -298,6 +310,22 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		actualTx := authReq.Rx
 		ok, id := h.config.Authenticator.Authenticate(h.conn.RemoteAddr(), authReq.Auth, actualTx)
 		if ok {
+			// Reject a client that cannot honor the host's compression policy
+			// during authentication, before the connection is marked ready.
+			// A none host never requires a declaration, so legacy clients keep
+			// working against it. This check runs after the token check so a
+			// wrong credential still produces the normal authentication failure.
+			if protocol.IsCompressedAlgorithm(h.config.CompressionAlgorithm) &&
+				(!protocol.SupportsToken(authReq.CompressionAlgorithm, h.config.CompressionAlgorithm) ||
+					!protocol.SupportsToken(authReq.CompressionPreset, h.config.CompressionPreset) ||
+					(h.config.CompressionMinBytes != protocol.DefaultCompressionMinBytes &&
+						authReq.CompressionMinBytes != protocol.CompressionMinBytesCapability)) {
+				if h.config.ErrorObserver != nil {
+					h.config.ErrorObserver(coreerrors.CompressionRequiredError{})
+				}
+				w.WriteHeader(protocol.StatusCompressionRequired)
+				return
+			}
 			// Set authenticated flag
 			h.authID = id
 			if h.config.IgnoreClientBandwidth {
@@ -320,9 +348,12 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			// Auth OK, send response
 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
-				UDPEnabled: false,
-				Rx:         h.config.BandwidthConfig.MaxRx,
-				RxAuto:     h.config.IgnoreClientBandwidth,
+				UDPEnabled:           false,
+				Rx:                   h.config.BandwidthConfig.MaxRx,
+				RxAuto:               h.config.IgnoreClientBandwidth,
+				CompressionAlgorithm: h.config.CompressionAlgorithm,
+				CompressionPreset:    h.config.CompressionPreset,
+				CompressionMinBytes:  compressionMinBytesPtr(h.config.CompressionMinBytes),
 			})
 			cc := observe.Congestion{Type: h.config.CongestionConfig.Type}
 			if actualTx > 0 {
@@ -424,12 +455,45 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 	if h.config.EventLogger != nil {
 		h.config.EventLogger.TCPRequest(h.conn.RemoteAddr(), h.authID, reqAddr)
 	}
+	// Optional HyperConduit stream layer (compression). It runs before the
+	// backend is dialed and before the TCP response, so a peer that fails
+	// negotiation never reaches Minecraft and never receives the HCMETA
+	// preface. The stream deadline from RequestTimeout still applies.
+	proxyStream := io.ReadWriteCloser(stream)
+	// The compression fields describe the actual per-stream negotiation, not
+	// just the host configuration: they stay empty unless the wrapper accepted
+	// the stream and returned a replacement stream.
+	compressionAlgorithm, compressionPreset := "", ""
+	if h.config.StreamWrapper != nil {
+		wrapped, wrapErr := h.config.StreamWrapper(h.conn.Context(), stream, observe.StreamContext{
+			ConnectionID: streamStats.ConnectionID,
+			StreamID:     int64(stream.StreamID()),
+			RemoteAddr:   h.conn.RemoteAddr().String(),
+		})
+		if wrapErr != nil {
+			_ = protocol.WriteTCPResponse(stream, false, "compression required")
+			_ = stream.Close()
+			if h.config.ErrorObserver != nil && h.conn.Context().Err() == nil {
+				h.config.ErrorObserver(wrapErr)
+			}
+			if h.config.EventLogger != nil {
+				h.config.EventLogger.TCPError(h.conn.RemoteAddr(), h.authID, reqAddr, wrapErr)
+			}
+			return
+		}
+		if wrapped != nil {
+			proxyStream = wrapped
+			compressionAlgorithm = h.config.CompressionAlgorithm
+			compressionPreset = h.config.CompressionPreset
+		}
+	}
 	// Dial target
 	streamStats.State.Store(StreamStateConnecting)
 	var tConn net.Conn
 	if outbound, ok := h.config.Outbound.(ContextOutbound); ok {
 		ctx := observe.WithStreamContext(h.conn.Context(), observe.StreamContext{
 			ConnectionID: streamStats.ConnectionID, StreamID: int64(stream.StreamID()), RemoteAddr: h.conn.RemoteAddr().String(),
+			CompressionAlgorithm: compressionAlgorithm, CompressionPreset: compressionPreset,
 		})
 		ctx, cancel := context.WithCancel(ctx)
 		stop := context.AfterFunc(stream.Context(), cancel)
@@ -461,10 +525,10 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 	streamStats.State.Store(StreamStateEstablished)
 	// Start proxying
 	if trafficLogger != nil {
-		err = copyTwoWayEx(h.authID, stream, tConn, trafficLogger, streamStats)
+		err = copyTwoWayEx(h.authID, proxyStream, tConn, trafficLogger, streamStats)
 	} else {
 		// Use the fast path if no traffic logger is set
-		err = copyTwoWay(stream, tConn)
+		err = copyTwoWay(proxyStream, tConn)
 	}
 	if h.config.EventLogger != nil {
 		h.config.EventLogger.TCPError(h.conn.RemoteAddr(), h.authID, reqAddr, err)
@@ -478,11 +542,26 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 	}
 }
 
-// handleCapability serves the fixed public capability document. An unset or
-// empty document is reported as 404 so probes classify the endpoint as
-// undeclared rather than mistaking an unrelated page for a declaration.
-func (h *h3sHandler) handleCapability(w http.ResponseWriter) {
-	body := h.config.CapabilityResponse
+// handleCapability serves the fixed public capability document. Requests that
+// opt in with the capability header receive the extended declaration; requests
+// without it keep the legacy five-field document so older strict readers still
+// parse the policy. An unset or empty document is reported as 404 so probes
+// classify the endpoint as undeclared rather than mistaking an unrelated page
+// for a declaration.
+func (h *h3sHandler) handleCapability(w http.ResponseWriter, r *http.Request) {
+	body := h.config.CapabilityResponseLegacy
+	if r.Header.Get(protocol.RequestHeaderHCCapability) == protocol.CapabilityOptInCompression {
+		body = h.config.CapabilityResponse
+	}
+	if len(body) == 0 {
+		// Fall back to whichever document exists. This keeps a caller that
+		// only sets the extended response working for old requests, and a
+		// caller that only sets the legacy response working for new requests.
+		body = h.config.CapabilityResponse
+		if len(body) == 0 {
+			body = h.config.CapabilityResponseLegacy
+		}
+	}
 	if len(body) == 0 {
 		w.WriteHeader(http.StatusNotFound)
 		return

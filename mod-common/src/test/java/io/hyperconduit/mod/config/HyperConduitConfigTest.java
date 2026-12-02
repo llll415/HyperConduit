@@ -39,6 +39,9 @@ class HyperConduitConfigTest {
         assertEquals("bbr", config.congestion);
         assertFalse(config.disableBrutal);
         assertFalse(config.disableVanillaTcp);
+        assertEquals("none", config.compressionAlgorithm);
+        assertEquals("fast", config.compressionPreset);
+        assertEquals(64, config.compressionMinBytes);
         assertEquals("", config.clientToken);
         assertEquals("", config.serverToken);
         assertEquals(5000, config.connectTimeoutMs);
@@ -70,6 +73,9 @@ class HyperConduitConfigTest {
         assertTrue(config.enabled);
         assertEquals(0, config.upMbps);
         assertEquals("bbr", config.congestion);
+        assertEquals("none", config.compressionAlgorithm);
+        assertEquals("fast", config.compressionPreset);
+        assertEquals(64, config.compressionMinBytes);
         assertEquals(5000, config.connectTimeoutMs);
         assertEquals(64, config.maxConnections);
         assertFalse(config.proxyProtocolV2);
@@ -85,6 +91,9 @@ class HyperConduitConfigTest {
         config.congestion = "reno";
         config.disableBrutal = true;
         config.disableVanillaTcp = true;
+        config.compressionAlgorithm = "zstd";
+        config.compressionPreset = "best";
+        config.compressionMinBytes = 128;
         config.clientToken = "client-token_123";
         config.serverToken = "server-token_456";
         config.connectTimeoutMs = 1234;
@@ -107,6 +116,19 @@ class HyperConduitConfigTest {
         config.save(directory);
 
         assertEquals("reno", HyperConduitConfig.load(directory).congestion);
+    }
+
+    @Test
+    void saveNormalizesCompressionValues(@TempDir Path directory) throws Exception {
+        HyperConduitConfig config = new HyperConduitConfig();
+        config.compressionAlgorithm = "ZSTD";
+        config.compressionPreset = "BALANCED";
+
+        config.save(directory);
+
+        HyperConduitConfig loaded = HyperConduitConfig.load(directory);
+        assertEquals("zstd", loaded.compressionAlgorithm);
+        assertEquals("balanced", loaded.compressionPreset);
     }
 
     @Test
@@ -145,13 +167,37 @@ class HyperConduitConfigTest {
     }
 
     @Test
+    void initializeVersionsPreservesValidSettingsAndResetsInvalidFiles(@TempDir Path directory) throws Exception {
+        Path file = directory.resolve(HyperConduitConfig.FILE_NAME);
+        for (String versionField : new String[]{"", "\"modVersion\":\"1.0.0\","}) {
+            Files.writeString(file, "{" + versionField + "\"enabled\":true,\"compressionMinBytes\":0}");
+            HyperConduitConfig config = HyperConduitConfig.initialize(directory, "1.1.0", "2.0.0"::equals);
+            assertTrue(config.enabled);
+            assertEquals(0, config.compressionMinBytes);
+            assertTrue(Files.readString(file).contains("\"modVersion\": \"1.1.0\""));
+        }
+        String current = "{\"modVersion\":\"1.1.0\",\"enabled\":true}";
+        Files.writeString(file, current);
+        HyperConduitConfig.initialize(directory, "1.1.0", "2.0.0"::equals);
+        assertEquals(current, Files.readString(file));
+
+        String newer = "{\"modVersion\":\"2.0.0\",\"futureField\":true}";
+        Files.writeString(file, newer);
+        assertEquals("config_newer_version", assertThrows(IllegalStateException.class,
+                () -> HyperConduitConfig.initialize(directory, "1.1.0", "2.0.0"::equals)).getMessage());
+        assertEquals(newer, Files.readString(file));
+
+        Files.writeString(file, "{\"modVersion\":\"1.1.0\",\"enabled\":\"invalid\"}");
+        assertFalse(HyperConduitConfig.initialize(directory, "1.1.0", "2.0.0"::equals).enabled);
+        assertTrue(Files.readString(file).contains("\"modVersion\": \"1.1.0\""));
+    }
+
+    @Test
     void loadRejectsNonStrictJson(@TempDir Path directory) throws Exception {
         assertLoadError(directory, "{\"enabled\":true,\"enabled\":false}", "config_duplicate_field");
         assertLoadError(directory, "{'enabled':true}", "config_invalid");
-        assertLoadError(directory, "// comment\n{\"enabled\":true}", "config_invalid");
         assertLoadError(directory, "/* comment */ {\"enabled\":true}", "config_invalid");
         assertLoadError(directory, "{\"enabled\":true /* comment */}", "config_invalid");
-        assertLoadError(directory, "{\"enabled\":true} // comment", "config_invalid");
         assertLoadError(directory, "{\"enabled\":true} {}", "config_invalid");
         assertLoadError(directory, "{\"enabled\":true,}", "config_invalid");
         assertLoadError(directory, "{enabled:true}", "config_invalid");
@@ -160,6 +206,8 @@ class HyperConduitConfigTest {
         assertLoadError(directory, "{\"upMbps\":-0}", "config_invalid");
         assertLoadError(directory, "{\"upMbps\":01}", "config_invalid");
         assertLoadError(directory, "{\"upMbps\":-1}", "config_up_mbps");
+        assertLoadError(directory, "{\"compressionMinBytes\":65537}",
+                "config_compression_min_bytes");
         assertLoadError(directory, "{\"clientToken\":\"café\"}", "config_client_token");
     }
 
@@ -204,6 +252,76 @@ class HyperConduitConfigTest {
         config.congestion = "cubic";
         assertInvalid(config);
         config.congestion = null;
+        assertInvalid(config);
+
+        config = new HyperConduitConfig();
+        config.compressionAlgorithm = "gzip";
+        assertInvalid(config);
+        config.compressionAlgorithm = null;
+        assertInvalid(config);
+
+        config = new HyperConduitConfig();
+        config.compressionPreset = "fastest";
+        assertInvalid(config);
+        config.compressionPreset = null;
+        assertInvalid(config);
+
+        config = new HyperConduitConfig();
+        config.compressionAlgorithm = "lz4";
+        config.compressionPreset = "fast";
+        assertDoesNotThrow(config::validate);
+        config.compressionPreset = "hc9";
+        assertDoesNotThrow(config::validate);
+        config.compressionPreset = "best";
+        assertInvalid(config);
+
+        config = new HyperConduitConfig();
+        config.compressionAlgorithm = "zstd";
+        config.compressionPreset = "better";
+        assertDoesNotThrow(config::validate);
+
+        config = new HyperConduitConfig();
+        config.compressionAlgorithm = "s2";
+        config.compressionPreset = "better";
+        assertDoesNotThrow(config::validate);
+        config.compressionPreset = "balanced";
+        assertInvalid(config);
+
+        config = new HyperConduitConfig();
+        config.compressionAlgorithm = "lzma2";
+        config.compressionPreset = "fast";
+        assertDoesNotThrow(config::validate);
+        config.compressionPreset = "better";
+        assertDoesNotThrow(config::validate);
+        config.compressionPreset = "best";
+        assertInvalid(config);
+
+        config = new HyperConduitConfig();
+        config.compressionAlgorithm = "brotli";
+        config.compressionPreset = "q0";
+        assertDoesNotThrow(config::validate);
+        config.compressionPreset = "q11";
+        assertDoesNotThrow(config::validate);
+        config.compressionPreset = "q12";
+        assertInvalid(config);
+        config.compressionPreset = "fast";
+        assertInvalid(config);
+
+        config = new HyperConduitConfig();
+        config.compressionAlgorithm = "kanzi";
+        config.compressionPreset = "l0";
+        assertDoesNotThrow(config::validate);
+        config.compressionPreset = "l9";
+        assertDoesNotThrow(config::validate);
+        config.compressionPreset = "l10";
+        assertInvalid(config);
+        config.compressionPreset = "fast";
+        assertInvalid(config);
+
+        config = new HyperConduitConfig();
+        config.compressionMinBytes = -1;
+        assertInvalid(config);
+        config.compressionMinBytes = HyperConduitConfig.MAX_COMPRESSION_MIN_BYTES + 1;
         assertInvalid(config);
     }
 
@@ -390,6 +508,19 @@ class HyperConduitConfigTest {
     }
 
     @Test
+    void compressionMinBytesParticipatesInEqualityAndCopy() {
+        HyperConduitConfig original = new HyperConduitConfig();
+        original.compressionMinBytes = 128;
+
+        HyperConduitConfig copy = original.copy();
+        assertEquals(original, copy);
+        assertEquals(original.hashCode(), copy.hashCode());
+
+        copy.compressionMinBytes = 0;
+        assertNotEquals(original, copy);
+    }
+
+    @Test
     void acceptsBoundaryValues() {
         HyperConduitConfig config = new HyperConduitConfig();
         config.upMbps = 1_000_000;
@@ -397,6 +528,7 @@ class HyperConduitConfigTest {
         config.congestion = "RENO";
         config.connectTimeoutMs = 120_000;
         config.maxConnections = 4096;
+        config.compressionMinBytes = HyperConduitConfig.MAX_COMPRESSION_MIN_BYTES;
         config.clientToken = "x".repeat(1024);
         config.serverToken = "a".repeat(1024);
 

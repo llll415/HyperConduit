@@ -51,19 +51,41 @@ public final class HyperConduitClientEvents {
     public static void addDebugText(CustomizeGuiOverlayEvent.DebugText event) {
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft.hasSingleplayerServer()) {
-            event.getLeft().addAll(HyperConduitServerEvents.statusLines(minecraft.getSingleplayerServer()));
+            int available = availableLines(event, minecraft);
+            if (available > 0) {
+                event.getLeft().addAll(HyperConduitServerEvents.statusLines(
+                        minecraft.getSingleplayerServer(), false, available));
+            }
             return;
         }
         Connection connection = activeConnection();
         var running = connection == null || connection.channel() == null ? null
                 : connection.channel().attr(TunnelMetrics.RUNNING_CONFIG).get();
-        event.getLeft().addAll(clientStatusLines(connection, running));
+        event.getLeft().addAll(clientStatusLines(connection, running, false));
+    }
+
+    /** Leaves one spare line so the overlay never grows past the scaled GUI height. */
+    private static int availableLines(CustomizeGuiOverlayEvent.DebugText event, Minecraft minecraft) {
+        int lineHeight = minecraft.font == null ? 9 : Math.max(1, minecraft.font.lineHeight);
+        int total = minecraft.getWindow().getGuiScaledHeight() / lineHeight;
+        return Math.max(0, total - event.getLeft().size() - 1);
     }
 
     @SubscribeEvent
     public static void registerClientCommands(RegisterClientCommandsEvent event) {
         event.getDispatcher().register(Commands.literal("hyperconduit")
                 .then(Commands.literal("status").executes(context -> {
+                    var localServer = Minecraft.getInstance().getSingleplayerServer();
+                    if (localServer != null) {
+                        localServer.execute(() -> {
+                            for (String line : HyperConduitServerEvents.statusLines(
+                                    localServer, true, Integer.MAX_VALUE)) {
+                                Minecraft.getInstance().execute(() -> context.getSource()
+                                        .sendSuccess(() -> Component.literal(line), false));
+                            }
+                        });
+                        return Command.SINGLE_SUCCESS;
+                    }
                     HyperConduitConfig config;
                     try {
                         config = ConfigHolder.getForConnection();
@@ -71,7 +93,7 @@ public final class HyperConduitClientEvents {
                         context.getSource().sendFailure(Component.literal(ConfigErrorText.describe(failure)));
                         return 0;
                     }
-                    for (String line : clientStatusLines(activeConnection(), config)) {
+                    for (String line : clientStatusLines(activeConnection(), config, true)) {
                         context.getSource().sendSuccess(() -> Component.literal(line), false);
                     }
                     return Command.SINGLE_SUCCESS;
@@ -88,13 +110,29 @@ public final class HyperConduitClientEvents {
     }
 
     static List<String> clientStatusLines(Connection connection, HyperConduitConfig config) {
+        return clientStatusLines(connection, config, false);
+    }
+
+    static List<String> clientStatusLines(Connection connection, HyperConduitConfig config,
+                                          boolean includeSamples) {
         if (!isTunnel(connection)) {
             String state = config == null || config.enabled ? "§e[未使用隧道]§r" : "§7[已禁用]§r";
             return List.of("§b[HyperConduit]§r " + state);
         }
+        var metrics = TunnelMetrics.connection(connection.channel());
         List<String> lines = new ArrayList<>();
-        lines.add("§b[HyperConduit]§r §a[隧道已连接]§r");
-        lines.add("§f[传输]§r " + TelemetryText.describe(TunnelMetrics.connection(connection.channel())));
+        lines.add("§b[HyperConduit]§r §a隧道已连接§r");
+        lines.add("§f传输：§r" + TelemetryText.transport(metrics, true));
+        lines.add("§f延迟：§r" + TelemetryText.latency(metrics));
+        lines.add("§f隧道压缩：§r" + TelemetryText.compressionLabel(metrics));
+        String ratio = TelemetryText.compressionRatio(metrics, true);
+        if (ratio != null) {
+            lines.add("§f压缩率：§r" + ratio);
+        }
+        String codec = TelemetryText.codecP95(metrics, includeSamples);
+        if (codec != null) {
+            lines.add("§f编解码 P95：§r" + codec);
+        }
         return lines;
     }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -60,6 +61,17 @@ type HandshakeInfo struct {
 	Congestion  observe.Congestion // Local sending controller, not the remote controller.
 	ServerAddr  net.Addr
 	ECHAccepted bool
+	// CompressionAlgorithm is the authenticated host decision ("none", "zstd",
+	// "lz4", "s2" or "lzma2"). It is empty when an older server did not send
+	// the header.
+	CompressionAlgorithm string
+	// CompressionPreset is the host preset for a compressed algorithm.
+	CompressionPreset string
+	// CompressionMinBytes is the host block threshold for a compressed
+	// connection. It is zero when the algorithm is none or an older server did
+	// not send the field, and protocol.DefaultCompressionMinBytes when a
+	// compressed host omitted it.
+	CompressionMinBytes int
 }
 
 func NewClient(config *Config) (Client, *HandshakeInfo, error) {
@@ -181,10 +193,22 @@ func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 		},
 		Header: make(http.Header),
 	}
-	protocol.AuthRequestToHeader(req.Header, protocol.AuthRequest{
+	authReq := protocol.AuthRequest{
 		Auth: c.config.Auth,
 		Rx:   c.config.BandwidthConfig.MaxRx,
-	})
+	}
+	if c.config.StreamWrapper != nil {
+		// Only declare the optional layer when this client actually installed
+		// the wrapper. A caller that leaves it nil keeps the legacy auth
+		// request and is rejected by a host that requires compression.
+		authReq.CompressionAlgorithm = protocol.CompressionAlgorithmList
+		authReq.CompressionPreset = protocol.CompressionPresetList
+		// Declare that this build can honor a host-chosen block threshold.
+		// A host that needs a non-default threshold rejects an older compressed
+		// client that omits this capability.
+		authReq.CompressionMinBytes = protocol.CompressionMinBytesCapability
+	}
+	protocol.AuthRequestToHeader(req.Header, authReq)
 	req = req.WithContext(ctx)
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
@@ -203,6 +227,9 @@ func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 	if resp.StatusCode != protocol.StatusAuthOK {
 		_ = resp.Body.Close()
 		cleanup()
+		if resp.StatusCode == protocol.StatusCompressionRequired {
+			return nil, coreErrs.CompressionRequiredError{}
+		}
 		return nil, coreErrs.AuthError{StatusCode: resp.StatusCode}
 	}
 	_ = resp.Body.Close()
@@ -215,6 +242,19 @@ func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 	}
 	// Auth OK
 	authResp := protocol.AuthResponseFromHeader(resp.Header)
+	if protocol.IsCompressedAlgorithm(authResp.CompressionAlgorithm) && authResp.CompressionMinBytesInvalid {
+		cleanup()
+		return nil, coreErrs.CompressionProtocolError{}
+	}
+	// Only a compressed connection has a threshold. A none/legacy host keeps
+	// the zero value so HandshakeInfo does not invent negotiation details.
+	compressionMinBytes := 0
+	if protocol.IsCompressedAlgorithm(authResp.CompressionAlgorithm) {
+		compressionMinBytes = protocol.DefaultCompressionMinBytes
+		if authResp.CompressionMinBytes != nil {
+			compressionMinBytes = *authResp.CompressionMinBytes
+		}
+	}
 	var actualTx uint64
 	if authResp.RxAuto {
 		// Server asks client to use bandwidth detection,
@@ -245,11 +285,14 @@ func (c *clientImpl) connect(ctx context.Context) (*HandshakeInfo, error) {
 	c.observation = observe.New(qc, "client", cc)
 	// No application UDP API or QUIC datagram capability is exposed.
 	return &HandshakeInfo{
-		UDPEnabled:  false,
-		Tx:          actualTx,
-		Congestion:  cc,
-		ServerAddr:  c.config.ServerAddr,
-		ECHAccepted: qc.ConnectionState().TLS.ECHAccepted,
+		UDPEnabled:           false,
+		Tx:                   actualTx,
+		Congestion:           cc,
+		ServerAddr:           c.config.ServerAddr,
+		ECHAccepted:          qc.ConnectionState().TLS.ECHAccepted,
+		CompressionAlgorithm: authResp.CompressionAlgorithm,
+		CompressionPreset:    authResp.CompressionPreset,
+		CompressionMinBytes:  compressionMinBytes,
 	}, nil
 }
 
@@ -333,7 +376,27 @@ func (c *clientImpl) TCPContext(ctx context.Context, addr string) (net.Conn, err
 		_ = stream.Close()
 		return nil, wrapIfConnectionClosed(err)
 	}
+	// Optional HyperConduit stream layer (compression). It runs after the
+	// request and before the response so the client and server exchange a
+	// bounded preface in the same flight as the request.
+	var wrapper io.ReadWriteCloser
+	if c.config.StreamWrapper != nil {
+		wrapped, wrapErr := c.config.StreamWrapper(ctx, stream, c.streamContext(stream))
+		if wrapErr != nil {
+			if ctxErr := stopCancellation(wrapErr); ctxErr != nil {
+				return nil, ctxErr
+			}
+			_ = stream.Close()
+			return nil, wrapErr
+		}
+		wrapper = wrapped
+	}
 	if c.config.FastOpen {
+		if wrapper != nil {
+			// Unreachable: verifyAndFill rejects this combination.
+			_ = stream.Close()
+			return nil, coreErrs.ConfigError{Field: "StreamWrapper", Reason: "is not supported with FastOpen"}
+		}
 		// Don't wait for the response when fast open is enabled.
 		// Return the connection immediately, defer the response handling
 		// to the first Read() call.
@@ -371,13 +434,17 @@ func (c *clientImpl) TCPContext(ctx context.Context, addr string) (net.Conn, err
 	// The context controls only the dial. Clear its deadline so it does not
 	// leak into the lifetime of the returned connection.
 	_ = stream.SetDeadline(time.Time{})
-	return &tcpConn{
+	conn := &tcpConn{
 		Orig:             stream,
 		PseudoLocalAddr:  c.conn.LocalAddr(),
 		PseudoRemoteAddr: c.conn.RemoteAddr(),
 		Established:      true,
 		Context:          c.streamContext(stream),
-	}, nil
+	}
+	if wrapper != nil {
+		return &wrappedTCPConn{tcpConn: conn, wrapped: wrapper}, nil
+	}
+	return conn, nil
 }
 
 func (c *clientImpl) Close() error {
@@ -486,3 +553,16 @@ func (c *tcpConn) SetReadDeadline(t time.Time) error {
 func (c *tcpConn) SetWriteDeadline(t time.Time) error {
 	return c.Orig.SetWriteDeadline(t)
 }
+
+// wrappedTCPConn is a TCP proxy connection whose payload is transformed by a
+// stream wrapper (for example compression). Address, deadline and stream
+// context methods are inherited from the underlying tcpConn; Read, Write and
+// Close go through the wrapper.
+type wrappedTCPConn struct {
+	*tcpConn
+	wrapped io.ReadWriteCloser
+}
+
+func (c *wrappedTCPConn) Read(p []byte) (int, error)  { return c.wrapped.Read(p) }
+func (c *wrappedTCPConn) Write(p []byte) (int, error) { return c.wrapped.Write(p) }
+func (c *wrappedTCPConn) Close() error                { return c.wrapped.Close() }

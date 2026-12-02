@@ -191,7 +191,13 @@ public final class TunnelConfigCommands {
                 .fromKey(StringArgumentType.getString(context, "key"))
                 .orElse(null);
         if (key != null) {
-            for (String suggestion : key.valueSuggestions()) {
+            HyperConduitConfig config = null;
+            try {
+                config = ConfigHolder.get();
+            } catch (RuntimeException ignored) {
+                // Completion is best effort; fall back to the union of known values.
+            }
+            for (String suggestion : key.valueSuggestions(config)) {
                 builder.suggest(suggestion);
             }
         }

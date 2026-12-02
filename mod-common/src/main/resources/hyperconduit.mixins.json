@@ -8,7 +8,8 @@
     "ServerStatusMixin",
     "StatusPacketMixin",
     "server.MinecraftServerStatusMixin",
-    "server.ServerConnectionListenerMixin"
+    "server.ServerConnectionListenerMixin",
+    "server.ServerLoginCompressionMixin"
   ],
   "client": [
     "client.ServerNameResolverMixin",

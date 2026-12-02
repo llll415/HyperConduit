@@ -1,7 +1,9 @@
 package io.hyperconduit.neoforge.client;
 
+import io.hyperconduit.mod.bridge.CompressionText;
 import io.hyperconduit.mod.config.ConfigHolder;
 import io.hyperconduit.mod.config.HyperConduitConfig;
+import io.hyperconduit.sidecar.CompressionDetails;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
@@ -33,8 +35,8 @@ public final class HyperConduitConfigScreen extends Screen {
     private static final int HINT_COLOR = 0xE8E8E8;
     private static final int ERROR_COLOR = 0xFF8080;
     private static final String ERROR_PREFIX = "[HyperConduit] ";
-    private static final int ROW = 22;
-    private static final int TOP = 36;
+    private static final int ROW = 20;
+    private static final int TOP = 32;
 
     private final Screen parent;
     private final HyperConduitConfig base;
@@ -52,6 +54,9 @@ public final class HyperConduitConfigScreen extends Screen {
     private EditBox connectTimeout;
     private EditBox maxConnections;
     private EditBox proxySources;
+    private Button compressionAlgorithm;
+    private Button compressionPreset;
+    private EditBox compressionMinBytes;
     private String errorMessage;
 
     public HyperConduitConfigScreen(Screen parent) {
@@ -145,6 +150,40 @@ public final class HyperConduitConfigScreen extends Screen {
 
         maxConnections = numericBox(rightX + labelWidth, rightY, fieldWidth, config.maxConnections, "最大连接数");
         addRenderableWidget(maxConnections);
+        rightY += ROW;
+        int compressionWidth = Math.max(60, (columnWidth - 4) / 2);
+        compressionAlgorithm = Button.builder(
+                        Component.literal("压缩: " + CompressionText.algorithmLabel(config.compressionAlgorithm)),
+                        button -> {
+                            config.compressionAlgorithm = nextAlgorithm(config.compressionAlgorithm);
+                            if (!CompressionDetails.NONE.equals(config.compressionAlgorithm)) {
+                                // An unavailable preset (for example best under LZ4) must never
+                                // make the surrounding save fail after switching algorithms.
+                                config.compressionPreset = CompressionDetails.presetFor(
+                                        config.compressionAlgorithm, config.compressionPreset);
+                            }
+                            refreshCompressionButtons();
+                        })
+                .bounds(rightX, rightY, compressionWidth, 20).build();
+        addRenderableWidget(compressionAlgorithm);
+        compressionPreset = Button.builder(
+                        Component.literal("预设: " + CompressionText.presetLabel(
+                                config.compressionAlgorithm, config.compressionPreset)),
+                        button -> {
+                            config.compressionPreset = nextPreset(
+                                    config.compressionAlgorithm, config.compressionPreset);
+                            refreshCompressionButtons();
+                        })
+                .bounds(rightX + columnWidth - compressionWidth, rightY, compressionWidth, 20).build();
+        addRenderableWidget(compressionPreset);
+        rightY += ROW;
+        compressionMinBytes = numericBox(rightX + labelWidth, rightY, fieldWidth,
+                config.compressionMinBytes, "最小压缩块大小（字节）");
+        compressionMinBytes.setTooltip(Tooltip.create(Component.literal(
+                "仅主机生效：小于此大小的隧道数据块直接发送，不尝试压缩（各压缩算法共用）。"
+                        + "设为 0 则不按大小跳过。重启隧道后生效。")));
+        addRenderableWidget(compressionMinBytes);
+        refreshCompressionButtons();
         rightY += ROW + 4;
         addRenderableWidget(Button.builder(Component.literal("清除客户端口令"), button -> {
             config.clientToken = ""; clientToken.setValue(""); clientToken.setHint(Component.literal("留空不使用"));
@@ -176,7 +215,9 @@ public final class HyperConduitConfigScreen extends Screen {
         if (notice != null) {
             drawCenteredWrapped(graphics, notice, 24, ERROR_COLOR);
         } else {
-            drawCentered(graphics, Component.literal("保存后将在下一次连接或开放局域网时生效"), 24, HINT_COLOR);
+            drawCenteredWrapped(graphics,
+                    "保存后将在下一次连接或开放局域网时生效；主机配置需重启隧道程序应用",
+                    24, HINT_COLOR);
         }
 
         drawFieldLabel(graphics, "发送Mbps", upMbps);
@@ -186,6 +227,9 @@ public final class HyperConduitConfigScreen extends Screen {
         drawFieldLabel(graphics, "超时(ms)", connectTimeout);
         drawFieldLabel(graphics, "最大连接", maxConnections);
         drawFieldLabel(graphics, "可信来源", proxySources);
+        if (compressionMinBytes != null && compressionMinBytes.visible) {
+            drawScaledFieldLabel(graphics, "最小压缩块大小（字节）", compressionMinBytes);
+        }
     }
 
     private void drawCentered(GuiGraphics graphics, Component text, int y, int color) {
@@ -204,6 +248,78 @@ public final class HyperConduitConfigScreen extends Screen {
             return;
         }
         graphics.drawString(font, text, box.getX() - labelWidth, box.getY() + 6, LABEL_COLOR, true);
+    }
+
+    /** Draws a label that may be wider than {@link #labelWidth} by shrinking it to fit. */
+    private void drawScaledFieldLabel(GuiGraphics graphics, String text, EditBox box) {
+        int textWidth = font.width(text);
+        float scale = textWidth <= labelWidth ? 1.0f : (float) labelWidth / textWidth;
+        float x = box.getX() - labelWidth;
+        float y = box.getY() + (box.getHeight() - font.lineHeight * scale) / 2.0f;
+        graphics.pose().pushPose();
+        graphics.pose().scale(scale, scale, 1.0f);
+        graphics.drawString(font, text, Math.round(x / scale), Math.round(y / scale),
+                LABEL_COLOR, true);
+        graphics.pose().popPose();
+    }
+
+    private void refreshCompressionButtons() {
+        if (compressionAlgorithm != null) {
+            compressionAlgorithm.setMessage(Component.literal(
+                    "压缩: " + CompressionText.algorithmLabel(config.compressionAlgorithm)));
+        }
+        String algorithm = config.compressionAlgorithm;
+        boolean compressed = !CompressionDetails.presetsFor(algorithm).isEmpty();
+        boolean hasPresetChoice = CompressionDetails.presetsFor(algorithm).size() > 1;
+        if (compressionAlgorithm != null) {
+            boolean experimental = compressed && !CompressionDetails.ZSTD.equals(algorithm)
+                    && !CompressionDetails.LZ4.equals(algorithm);
+            compressionAlgorithm.setTooltip(Tooltip.create(Component.literal(
+                    "仅主机生效：经过 HC 隧道的上行和下行均使用此算法。\n重启隧道后生效。"
+                            + (experimental ? "\n当前算法为实验性。" : ""))));
+        }
+        if (compressionPreset != null) {
+            compressionPreset.visible = compressed;
+            compressionPreset.active = hasPresetChoice;
+            compressionPreset.setMessage(Component.literal(
+                    "预设: " + CompressionText.presetLabel(
+                            config.compressionAlgorithm, config.compressionPreset)));
+            compressionPreset.setTooltip(Tooltip.create(Component.literal(presetHint(algorithm))));
+        }
+        if (compressionMinBytes != null) {
+            // The host threshold is shared by every compressed algorithm.
+            compressionMinBytes.visible = compressed;
+            compressionMinBytes.active = compressed;
+        }
+    }
+
+    private static String presetHint(String algorithm) {
+        String options = switch (algorithm == null ? CompressionDetails.NONE : algorithm) {
+            case CompressionDetails.ZSTD -> "可选：快速（默认）、均衡、较高压缩、高压缩。";
+            case CompressionDetails.LZ4 -> "可选：快速（默认）、HC1–HC9。";
+            case CompressionDetails.S2 -> "可选：快速（默认）、较高压缩、最高压缩。";
+            case CompressionDetails.LZMA2 -> "可选：快速（默认）、较高压缩。"
+                    + "较高压缩处理重复数据时，单块编码可能耗时数秒。";
+            case CompressionDetails.BROTLI -> "可选：q0–q11，默认 q5。";
+            case CompressionDetails.KANZI -> "可选：L0–L9，默认 L3。L0 不压缩；L8–L9 的内存分配开销较高。";
+            default -> "选择压缩算法后可调整预设。";
+        };
+        return "仅主机生效：上行和下行使用同一预设。重启隧道后生效。\n" + options;
+    }
+
+    private static String nextAlgorithm(String current) {
+        List<String> algorithms = CompressionDetails.algorithms();
+        int index = current == null ? -1 : algorithms.indexOf(current);
+        return index < 0 ? CompressionDetails.ZSTD : algorithms.get((index + 1) % algorithms.size());
+    }
+
+    private static String nextPreset(String algorithm, String current) {
+        List<String> presets = CompressionDetails.presetsFor(algorithm);
+        if (presets.isEmpty()) {
+            return CompressionDetails.FAST;
+        }
+        int index = presets.indexOf(current);
+        return presets.get((index + 1) % presets.size());
     }
 
     private Button toggleButton(int x, int y, int width, String label, boolean initial,
@@ -260,6 +376,13 @@ public final class HyperConduitConfigScreen extends Screen {
         config.downMbps = parse(downMbps, 0);
         config.connectTimeoutMs = parse(connectTimeout, 5000);
         config.maxConnections = parse(maxConnections, 64);
+        config.compressionMinBytes = parse(compressionMinBytes,
+                HyperConduitConfig.DEFAULT_COMPRESSION_MIN_BYTES);
+        if (!CompressionDetails.NONE.equals(config.compressionAlgorithm)) {
+            // Defensive: a preset left over from a previous algorithm must not block saving.
+            config.compressionPreset = CompressionDetails.presetFor(
+                    config.compressionAlgorithm, config.compressionPreset);
+        }
 
         String client = clientToken.getValue();
         if (!client.isEmpty()) {
@@ -309,6 +432,15 @@ public final class HyperConduitConfigScreen extends Screen {
         String message = switch (code) {
             case "config_up_mbps", "config_down_mbps" -> "带宽必须在 0–1000000 Mbps 之间。";
             case "config_congestion" -> "拥塞控制只能是 BBR 或 Reno。";
+            case "config_compression_algorithm" ->
+                    "隧道压缩算法只能是 none、zstd、lz4、s2、lzma2、brotli 或 kanzi。";
+            case "config_compression_preset" ->
+                    "隧道压缩预设无效：Zstd 支持 fast/balanced/better/best，"
+                            + "LZ4 支持 fast/hc1–hc9，S2 支持 fast/better/best，"
+                            + "LZMA2 支持 fast/better，Brotli 支持 q0–q11，"
+                            + "Kanzi 支持 l0–l9（默认 l3）。";
+            case "config_compression_min_bytes" ->
+                    "最小压缩块大小无效，请输入 0 至 65536 之间的整数。";
             case "config_client_token", "config_server_token" ->
                     "口令只能包含可打印 ASCII 字符（≤1024，首尾不能为空白）。";
             case "config_connect_timeout" -> "连接超时必须在 100–120000 毫秒之间。";

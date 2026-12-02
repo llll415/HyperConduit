@@ -40,23 +40,38 @@ const (
 	capabilityHost = "hyperconduit"
 	capabilityPath = "/capability"
 
+	// capabilityOptInHeader asks a current server for the extended declaration
+	// (including compression). The wire values must match the server's protocol
+	// constants; an older server ignores the header and returns the original
+	// five-field document, which this parser still accepts.
+	capabilityOptInHeader = "Hysteria-HC-Capability"
+	capabilityOptInValue  = "compression"
+
 	checkTimeout           = 3 * time.Second
 	maxResponseHeaderBytes = 4 << 10
 	maxBodyBytes           = 1024
 	maxProtocol            = 999_999_999 // matches the Java-side [1-9][0-9]{0,8}
 )
 
-// Declaration is the exact five-field public capability object. It contains no
+// Declaration is the exact public capability object. It contains no
 // credentials; tokenRequired is a boolean, never the token itself.
+//
+// CompressionAlgorithm and CompressionPreset are additive optional fields:
+// older servers omit both, which means "undeclared" rather than "disabled".
+// A declaration without them must stay valid for old and new readers.
 type Declaration struct {
 	Protocol      int  `json:"protocol"`
 	Enabled       bool `json:"enabled"`
 	TCPAllowed    bool `json:"tcpAllowed"`
 	DisableBrutal bool `json:"disableBrutal"`
 	TokenRequired bool `json:"tokenRequired"`
+
+	CompressionAlgorithm string `json:"compressionAlgorithm,omitempty"`
+	CompressionPreset    string `json:"compressionPreset,omitempty"`
 }
 
-// NewDeclaration builds a current-protocol declaration.
+// NewDeclaration builds a current-protocol declaration without compression
+// fields, matching the original five-field schema.
 func NewDeclaration(enabled, tcpAllowed, disableBrutal, tokenRequired bool) Declaration {
 	return Declaration{
 		Protocol:      Protocol,
@@ -65,6 +80,41 @@ func NewDeclaration(enabled, tcpAllowed, disableBrutal, tokenRequired bool) Decl
 		DisableBrutal: disableBrutal,
 		TokenRequired: tokenRequired,
 	}
+}
+
+// NewDeclarationWithCompression builds a current-protocol declaration that also
+// advertises the host's effective compression policy. An empty algorithm means
+// "none"; the preset is only emitted for a compressed algorithm.
+func NewDeclarationWithCompression(enabled, tcpAllowed, disableBrutal, tokenRequired bool, algorithm, preset string) Declaration {
+	d := NewDeclaration(enabled, tcpAllowed, disableBrutal, tokenRequired)
+	if algorithm == "" {
+		algorithm = "none"
+	}
+	d.CompressionAlgorithm = algorithm
+	switch algorithm {
+	case "none":
+	case "zstd":
+		if preset == "" {
+			preset = "balanced"
+		}
+		d.CompressionPreset = preset
+	case "lz4", "s2", "lzma2":
+		if preset == "" {
+			preset = "fast"
+		}
+		d.CompressionPreset = preset
+	case "brotli":
+		if preset == "" {
+			preset = "q5"
+		}
+		d.CompressionPreset = preset
+	case "kanzi":
+		if preset == "" {
+			preset = "l3"
+		}
+		d.CompressionPreset = preset
+	}
+	return d
 }
 
 // Result is the only output of a capability check. State is one of the State*
@@ -123,6 +173,7 @@ func Check(ctx context.Context, address string) Result {
 	if err != nil {
 		return Result{State: StateUnknown}
 	}
+	req.Header.Set(capabilityOptInHeader, capabilityOptInValue)
 	resp, err := client.Do(req)
 	if err != nil {
 		return Result{State: StateUnknown}
@@ -240,7 +291,8 @@ func validateAddress(address string) (netip.AddrPort, error) {
 // parseCapability enforces no duplicate keys, no unknown keys, no trailing data,
 // a positive integer protocol, and boolean policy values. A different positive
 // protocol is returned without policy so the caller can report incompatible;
-// the current protocol requires exactly the five documented fields.
+// the current protocol requires the five original fields and accepts the two
+// optional compression fields as a pair.
 func parseCapability(data []byte) (Declaration, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
@@ -253,9 +305,10 @@ func parseCapability(data []byte) (Declaration, error) {
 		return Declaration{}, errors.New("probe: capability is not an object")
 	}
 
-	seen := make(map[string]struct{}, 5)
+	seen := make(map[string]struct{}, 7)
 	var declaration Declaration
 	var haveProtocol, haveEnabled, haveTCPAllowed, haveDisableBrutal, haveTokenRequired bool
+	var haveCompressionAlgorithm, haveCompressionPreset bool
 	for dec.More() {
 		keyToken, err := dec.Token()
 		if err != nil {
@@ -310,6 +363,33 @@ func parseCapability(data []byte) (Declaration, error) {
 			}
 			declaration.TokenRequired = *value
 			haveTokenRequired = true
+		case "compressionAlgorithm":
+			var value *string
+			if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+				return Declaration{}, errors.New("probe: invalid compressionAlgorithm")
+			}
+			switch *value {
+			case "none", "zstd", "lz4", "s2", "lzma2", "brotli", "kanzi":
+			default:
+				return Declaration{}, errors.New("probe: invalid compressionAlgorithm")
+			}
+			declaration.CompressionAlgorithm = *value
+			haveCompressionAlgorithm = true
+		case "compressionPreset":
+			var value *string
+			if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+				return Declaration{}, errors.New("probe: invalid compressionPreset")
+			}
+			switch *value {
+			case "fast", "balanced", "better", "best",
+				"hc1", "hc2", "hc3", "hc4", "hc5", "hc6", "hc7", "hc8", "hc9",
+				"q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "q11",
+				"l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9":
+			default:
+				return Declaration{}, errors.New("probe: invalid compressionPreset")
+			}
+			declaration.CompressionPreset = *value
+			haveCompressionPreset = true
 		default:
 			return Declaration{}, errors.New("probe: unknown capability field")
 		}
@@ -338,8 +418,82 @@ func parseCapability(data []byte) (Declaration, error) {
 	if !haveEnabled || !haveTCPAllowed || !haveDisableBrutal || !haveTokenRequired {
 		return Declaration{}, errors.New("probe: missing capability field")
 	}
-	if len(seen) != 5 {
+	// Compression fields are optional as a pair. A preset without an algorithm
+	// is meaningless, and "none" never carries a preset.
+	if haveCompressionPreset && !haveCompressionAlgorithm {
+		return Declaration{}, errors.New("probe: compressionPreset without compressionAlgorithm")
+	}
+	if haveCompressionAlgorithm {
+		switch declaration.CompressionAlgorithm {
+		case "none":
+			if haveCompressionPreset {
+				return Declaration{}, errors.New("probe: compressionPreset with compressionAlgorithm none")
+			}
+		case "zstd":
+			if !haveCompressionPreset {
+				return Declaration{}, errors.New("probe: missing compressionPreset")
+			}
+			switch declaration.CompressionPreset {
+			case "fast", "balanced", "better", "best":
+			default:
+				return Declaration{}, errors.New("probe: invalid compressionPreset")
+			}
+		case "lz4":
+			if !haveCompressionPreset {
+				return Declaration{}, errors.New("probe: missing compressionPreset")
+			}
+			switch declaration.CompressionPreset {
+			case "fast", "hc1", "hc2", "hc3", "hc4", "hc5", "hc6", "hc7", "hc8", "hc9":
+			default:
+				return Declaration{}, errors.New("probe: invalid compressionPreset")
+			}
+		case "s2":
+			if !haveCompressionPreset {
+				return Declaration{}, errors.New("probe: missing compressionPreset")
+			}
+			switch declaration.CompressionPreset {
+			case "fast", "better", "best":
+			default:
+				return Declaration{}, errors.New("probe: invalid compressionPreset")
+			}
+		case "lzma2":
+			if !haveCompressionPreset {
+				return Declaration{}, errors.New("probe: missing compressionPreset")
+			}
+			switch declaration.CompressionPreset {
+			case "fast", "better":
+			default:
+				return Declaration{}, errors.New("probe: invalid compressionPreset")
+			}
+		case "brotli":
+			if !haveCompressionPreset {
+				return Declaration{}, errors.New("probe: missing compressionPreset")
+			}
+			switch declaration.CompressionPreset {
+			case "q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "q11":
+			default:
+				return Declaration{}, errors.New("probe: invalid compressionPreset")
+			}
+		case "kanzi":
+			if !haveCompressionPreset {
+				return Declaration{}, errors.New("probe: missing compressionPreset")
+			}
+			switch declaration.CompressionPreset {
+			case "l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9":
+			default:
+				return Declaration{}, errors.New("probe: invalid compressionPreset")
+			}
+		}
+	}
+	if len(seen) != 5+boolInt(haveCompressionAlgorithm)+boolInt(haveCompressionPreset) {
 		return Declaration{}, errors.New("probe: unknown capability field")
 	}
 	return declaration, nil
+}
+
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
 }

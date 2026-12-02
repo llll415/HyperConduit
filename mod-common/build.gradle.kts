@@ -34,6 +34,9 @@ dependencies {
 neoForge {
     version = "21.1.252"
 
+    // Test-only: let mixin selector tests inspect the real Minecraft/NeoForge classes.
+    addModdingDependenciesTo(sourceSets.named("test").get())
+
     // Parchment gives us readable parameter names on top of Mojang's official mappings.
     parchment {
         minecraftVersion = "1.21.1"

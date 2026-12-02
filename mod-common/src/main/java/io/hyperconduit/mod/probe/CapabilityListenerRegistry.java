@@ -1,5 +1,6 @@
 package io.hyperconduit.mod.probe;
 
+import io.hyperconduit.sidecar.CompressionDetails;
 import io.netty.channel.ChannelFuture;
 
 import java.util.List;
@@ -28,7 +29,12 @@ public final class CapabilityListenerRegistry {
      * future that fails or closes removes this entry; it never contributes tcpAllowed.
      */
     public Handle add(ChannelFuture publicTcp, boolean disableBrutal, boolean tokenRequired) {
-        Listener listener = new Listener(disableBrutal, tokenRequired);
+        return add(publicTcp, disableBrutal, tokenRequired, null);
+    }
+
+    public Handle add(ChannelFuture publicTcp, boolean disableBrutal, boolean tokenRequired,
+                      CompressionDetails compression) {
+        Listener listener = new Listener(disableBrutal, tokenRequired, compression);
         listeners.add(listener);
         if (publicTcp != null) listener.watch(publicTcp);
         return listener;
@@ -46,6 +52,8 @@ public final class CapabilityListenerRegistry {
         boolean tcpAllowed = false;
         Boolean disableBrutal = null;
         Boolean tokenRequired = null;
+        CompressionDetails compression = null;
+        boolean compressionSeen = false;
         boolean mixedPolicy = false;
         for (Listener listener : listeners) {
             if (!listener.active) continue;
@@ -56,10 +64,17 @@ public final class CapabilityListenerRegistry {
             else if (disableBrutal != listener.disableBrutal) mixedPolicy = true;
             if (tokenRequired == null) tokenRequired = listener.tokenRequired;
             else if (tokenRequired != listener.tokenRequired) mixedPolicy = true;
+            if (!compressionSeen) {
+                compression = listener.compression;
+                compressionSeen = true;
+            } else if (!java.util.Objects.equals(compression, listener.compression)) {
+                mixedPolicy = true;
+            }
         }
         if (mixedPolicy) return CapabilityDetails.UNKNOWN;
         if (!enabled) return CapabilityDetails.declaration(false, tcpAllowed, false, false);
-        return CapabilityDetails.declaration(true, tcpAllowed, disableBrutal, tokenRequired);
+        return CapabilityDetails.declaration(true, tcpAllowed, disableBrutal, tokenRequired,
+                compression);
     }
 
     /** Removes every entry; used by the listener stop hook. */
@@ -78,7 +93,12 @@ public final class CapabilityListenerRegistry {
          * after the replacement process is READY, so the aggregate never advertises an unapplied
          * {@code disableBrutal} or token policy.
          */
-        void policy(boolean disableBrutal, boolean tokenRequired);
+        default void policy(boolean disableBrutal, boolean tokenRequired) {
+            policy(disableBrutal, tokenRequired, null);
+        }
+
+        /** Compression-aware policy snapshot; {@code null} means the host has not declared it. */
+        void policy(boolean disableBrutal, boolean tokenRequired, CompressionDetails compression);
 
         void remove();
     }
@@ -86,15 +106,18 @@ public final class CapabilityListenerRegistry {
     private final class Listener implements Handle {
         private volatile boolean disableBrutal;
         private volatile boolean tokenRequired;
+        private volatile CompressionDetails compression;
         private volatile boolean sidecarAlive;
         private volatile BooleanSupplier sidecarProbe;
         private volatile boolean publicTcpAlive;
         private volatile ChannelFuture publicBind;
         private volatile boolean active = true;
 
-        private Listener(boolean disableBrutal, boolean tokenRequired) {
+        private Listener(boolean disableBrutal, boolean tokenRequired,
+                         CompressionDetails compression) {
             this.disableBrutal = disableBrutal;
             this.tokenRequired = tokenRequired;
+            this.compression = compression;
         }
 
         private void watch(ChannelFuture bound) {
@@ -130,9 +153,11 @@ public final class CapabilityListenerRegistry {
             sidecarAlive(alive.getAsBoolean());
         }
 
-        @Override public void policy(boolean disableBrutal, boolean tokenRequired) {
+        @Override public void policy(boolean disableBrutal, boolean tokenRequired,
+                                     CompressionDetails compression) {
             this.disableBrutal = disableBrutal;
             this.tokenRequired = tokenRequired;
+            this.compression = compression;
         }
 
         private boolean isSidecarAlive() {

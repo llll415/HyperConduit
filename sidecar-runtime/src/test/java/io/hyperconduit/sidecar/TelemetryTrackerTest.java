@@ -74,6 +74,106 @@ class TelemetryTrackerTest {
     }
 
     @Test
+    void acceptsTheOlderOptionalBindingListAndStillRejectsUnknownRootFields() throws Exception {
+        String withBindings = "{\"version\":1,\"event\":\"stats\",\"sequence\":1,"
+                + "\"elapsedNanos\":1000000000,\"connections\":[],\"bindings\":[],"
+                + "\"truncated\":false}";
+        assertNotNull(parse(withBindings));
+        assertInvalid("{\"version\":1,\"event\":\"stats\",\"sequence\":1,"
+                + "\"elapsedNanos\":1000000000,\"connections\":[],\"unknown\":[],"
+                + "\"truncated\":false}");
+    }
+
+    @Test
+    void parsesOptionalCompressionAndP95WithoutBreakingOldFrames() throws Exception {
+        String line = "{\"version\":1,\"event\":\"stats\",\"sequence\":1,\"elapsedNanos\":1000000000,"
+                + "\"connections\":[{\"id\":1,\"congestion\":\"bbr\",\"txTargetBytesPerSecond\":0,"
+                + "\"smoothedRttNanos\":38000000,\"bytesSent\":1000,\"bytesReceived\":2000,"
+                + "\"compression\":{\"algorithm\":\"zstd\",\"preset\":\"best\",\"streams\":1,"
+                + "\"txPlaintextBytes\":1000,\"txFramedBytes\":800,"
+                + "\"rxPlaintextBytes\":2000,\"rxFramedBytes\":2200,"
+                + "\"txCodecP95Nanos\":420000,\"rxCodecP95Nanos\":80000,"
+                + "\"txCodecSamples\":120,\"rxCodecSamples\":90},"
+                + "\"rttP95Nanos\":120000000,\"rttSamples\":12}],\"truncated\":false}";
+        TelemetryTracker.Frame frame = parse(line);
+        assertNotNull(frame);
+        TelemetryTracker.Sample sample = frame.connections().get(0);
+        assertEquals("zstd", sample.compression().algorithm());
+        assertEquals("best", sample.compression().preset());
+        assertEquals(120_000_000L, sample.rttP95Nanos());
+        assertEquals(800, sample.txFramedBytes());
+        assertEquals(420_000L, sample.txCodecP95Nanos());
+        assertEquals(80_000L, sample.rxCodecP95Nanos());
+        assertEquals(120, sample.txCodecSamples());
+        assertEquals(90, sample.rxCodecSamples());
+
+        TelemetryTracker tracker = new TelemetryTracker();
+        assertTrue(tracker.accept(frame));
+        TelemetrySnapshot.Connection.Compression compression =
+                tracker.get().connections().get(1L).compression();
+        assertNotNull(compression);
+        assertTrue(compression.enabled());
+        assertEquals("best", compression.preset());
+        assertEquals(1, compression.streams());
+        assertEquals(420_000L, compression.txCodecP95Nanos());
+        assertEquals(80_000L, compression.rxCodecP95Nanos());
+        assertEquals(120, compression.txCodecSamples());
+        assertEquals(90, compression.rxCodecSamples());
+        assertEquals(120_000_000L, tracker.get().connections().get(1L).rttP95Nanos());
+
+        // An older sidecar has the same compression object without the codec fields; they read
+        // as zero (sampling), never as a reason to drop the frame.
+        String legacy = "{\"version\":1,\"event\":\"stats\",\"sequence\":1,"
+                + "\"elapsedNanos\":1000000000,\"connections\":[{\"id\":1,"
+                + "\"congestion\":\"bbr\",\"txTargetBytesPerSecond\":0,"
+                + "\"smoothedRttNanos\":38000000,\"bytesSent\":1000,\"bytesReceived\":2000,"
+                + "\"compression\":{\"algorithm\":\"zstd\",\"preset\":\"best\",\"streams\":1,"
+                + "\"txPlaintextBytes\":1000,\"txFramedBytes\":800,"
+                + "\"rxPlaintextBytes\":2000,\"rxFramedBytes\":2200}}],\"truncated\":false}";
+        TelemetryTracker.Frame legacyFrame = parse(legacy);
+        assertNotNull(legacyFrame);
+        assertEquals(0L, legacyFrame.connections().get(0).txCodecP95Nanos());
+        assertEquals(0L, legacyFrame.connections().get(0).rxCodecP95Nanos());
+        assertEquals(0L, legacyFrame.connections().get(0).txCodecSamples());
+        assertEquals(0L, legacyFrame.connections().get(0).rxCodecSamples());
+
+        // A malformed optional codec value is ignored without dropping the frame.
+        TelemetryTracker.Frame malformedCodec = parse(line
+                .replace("\"txCodecP95Nanos\":420000", "\"txCodecP95Nanos\":-1"));
+        assertNotNull(malformedCodec);
+        assertEquals(0L, malformedCodec.connections().get(0).txCodecP95Nanos());
+        assertEquals(120, malformedCodec.connections().get(0).txCodecSamples());
+
+        // A malformed optional pair is ignored, never a reason to drop the whole frame.
+        String malformed = line.replace("\"preset\":\"best\"", "\"preset\":\"fastest\"");
+        TelemetryTracker.Frame tolerant = parse(malformed);
+        assertNotNull(tolerant);
+        assertNull(tolerant.connections().get(0).compression());
+
+        TelemetryTracker.Frame lz4Frame = parse(line
+                .replace("\"algorithm\":\"zstd\"", "\"algorithm\":\"lz4\"")
+                .replace("\"preset\":\"best\"", "\"preset\":\"hc9\""));
+        assertNotNull(lz4Frame);
+        assertEquals("hc9", lz4Frame.connections().get(0).compression().preset());
+        TelemetryTracker lz4Tracker = new TelemetryTracker();
+        assertTrue(lz4Tracker.accept(lz4Frame));
+        assertTrue(lz4Tracker.get().connections().get(1L).compression().enabled());
+
+        TelemetryTracker.Frame kanziFrame = parse(line
+                .replace("\"algorithm\":\"zstd\"", "\"algorithm\":\"kanzi\"")
+                .replace("\"preset\":\"best\"", "\"preset\":\"l3\""));
+        assertNotNull(kanziFrame);
+        assertEquals("l3", kanziFrame.connections().get(0).compression().preset());
+        TelemetryTracker kanziTracker = new TelemetryTracker();
+        assertTrue(kanziTracker.accept(kanziFrame));
+        TelemetrySnapshot.Connection.Compression kanzi =
+                kanziTracker.get().connections().get(1L).compression();
+        assertNotNull(kanzi);
+        assertTrue(kanzi.enabled());
+        assertEquals("kanzi", kanzi.algorithm());
+    }
+
+    @Test
     void rejectsMoreThan128ConnectionsAndDuplicateIds() {
         List<String> many = new ArrayList<>();
         for (int i = 1; i <= 129; i++) many.add(conn(i, "bbr", 0, 0, 0, 0));

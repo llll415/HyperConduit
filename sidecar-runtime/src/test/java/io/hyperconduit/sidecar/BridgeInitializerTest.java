@@ -142,6 +142,93 @@ class BridgeInitializerTest {
     }
 
     @Test
+    void carriesOnlyCompleteNegotiatedZstdCompression() {
+        RecordingMinecraftInitializer recorder = new RecordingMinecraftInitializer();
+        EmbeddedChannel channel = new EmbeddedChannel(new BridgeInitializer(TOKEN, recorder));
+
+        try {
+            channel.writeInbound(Unpooled.wrappedBuffer(
+                    prefaceWithCompression(TOKEN, "203.0.113.9:25565", 42L, 7L, "zstd", "best")));
+
+            assertTrue(channel.isOpen());
+            assertEquals(1, recorder.activeCount());
+            assertEquals(new CompressionDetails("zstd", "best"),
+                    channel.attr(TunnelAttributes.COMPRESSION).get());
+            assertEquals(new CompressionDetails("zstd", "best"), recorder.compressionAtInit());
+        } finally {
+            channel.close();
+        }
+    }
+
+    @Test
+    void carriesOnlyCompleteNegotiatedFixedPresetCompression() {
+        String[][] declarations = {
+                {"lz4", "hc9"},
+                {"s2", "best"},
+                {"lzma2", "fast"},
+                {"lzma2", "better"},
+                {"brotli", "q0"},
+                {"brotli", "q11"},
+                {"kanzi", "l0"},
+                {"kanzi", "l3"},
+                {"kanzi", "l9"},
+        };
+        for (String[] declaration : declarations) {
+            RecordingMinecraftInitializer recorder = new RecordingMinecraftInitializer();
+            EmbeddedChannel channel = new EmbeddedChannel(new BridgeInitializer(TOKEN, recorder));
+            try {
+                channel.writeInbound(Unpooled.wrappedBuffer(
+                        prefaceWithCompression(TOKEN, "203.0.113.9:25565", 42L, 7L,
+                                declaration[0], declaration[1])));
+
+                assertTrue(channel.isOpen(), declaration[0]);
+                assertEquals(1, recorder.activeCount(), declaration[0]);
+                assertEquals(new CompressionDetails(declaration[0], declaration[1]),
+                        channel.attr(TunnelAttributes.COMPRESSION).get(), declaration[0]);
+                assertEquals(new CompressionDetails(declaration[0], declaration[1]),
+                        recorder.compressionAtInit(), declaration[0]);
+            } finally {
+                channel.close();
+            }
+        }
+    }
+
+    @Test
+    void leavesCompressionUnsetForIncompleteOrUnknownDeclaration() {
+        String[][] declarations = {
+                {"zstd", null},
+                {null, "best"},
+                {"none", "best"},
+                {"lz4", "best"},
+                {"lz4", "hc0"},
+                {"s2", "balanced"},
+                {"lzma2", "best"},
+                {"brotli", "fast"},
+                {"brotli", "q12"},
+                {"kanzi", "fast"},
+                {"kanzi", "l10"},
+                {"kanzi", null},
+                {"zstd", "turbo"},
+        };
+        for (String[] declaration : declarations) {
+            RecordingMinecraftInitializer recorder = new RecordingMinecraftInitializer();
+            EmbeddedChannel channel = new EmbeddedChannel(new BridgeInitializer(TOKEN, recorder));
+            try {
+                channel.writeInbound(Unpooled.wrappedBuffer(
+                        prefaceWithCompression(TOKEN, "203.0.113.9:25565", 42L, 7L,
+                                declaration[0], declaration[1])));
+
+                assertTrue(channel.isOpen(), "declaration must not break the trusted bridge");
+                assertEquals(1, recorder.activeCount());
+                assertNull(channel.attr(TunnelAttributes.COMPRESSION).get());
+                assertNull(recorder.compressionAtInit());
+            } finally {
+                channel.close();
+            }
+        }
+    }
+
+    @Test
     void closesPlainTcpBytesWithoutMagic() {
         RecordingMinecraftInitializer recorder = new RecordingMinecraftInitializer();
         EmbeddedChannel channel = new EmbeddedChannel(new BridgeInitializer(TOKEN, recorder));
@@ -284,11 +371,18 @@ class BridgeInitializerTest {
     }
 
     private static byte[] preface(String token, String peer, long connectionId, long streamId) {
+        return prefaceWithCompression(token, peer, connectionId, streamId, null, null);
+    }
+
+    private static byte[] prefaceWithCompression(String token, String peer, long connectionId, long streamId,
+                                                 String algorithm, String preset) {
         JsonObject metadata = new JsonObject();
         metadata.addProperty("token", token);
         metadata.addProperty("peer", peer);
         metadata.addProperty("connectionId", connectionId);
         metadata.addProperty("streamId", streamId);
+        if (algorithm != null) metadata.addProperty("compressionAlgorithm", algorithm);
+        if (preset != null) metadata.addProperty("compressionPreset", preset);
         byte[] json = metadata.toString().getBytes(StandardCharsets.UTF_8);
 
         byte[] preface = new byte[12 + json.length];
@@ -328,6 +422,7 @@ class BridgeInitializerTest {
         private volatile Boolean tunnelAtInit;
         private volatile Long connectionIdAtInit;
         private volatile Long streamIdAtInit;
+        private volatile CompressionDetails compressionAtInit;
 
         @Override
         protected void initChannel(Channel channel) {
@@ -335,6 +430,7 @@ class BridgeInitializerTest {
             tunnelAtInit = channel.attr(TunnelAttributes.TUNNEL).get();
             connectionIdAtInit = channel.attr(TunnelAttributes.CONNECTION_ID).get();
             streamIdAtInit = channel.attr(TunnelAttributes.STREAM_ID).get();
+            compressionAtInit = channel.attr(TunnelAttributes.COMPRESSION).get();
             activeCountAtInit = activeCount.get();
 
             channel.pipeline().addLast(new ChannelInboundHandlerAdapter() {
@@ -386,6 +482,10 @@ class BridgeInitializerTest {
 
         Long streamIdAtInit() {
             return streamIdAtInit;
+        }
+
+        CompressionDetails compressionAtInit() {
+            return compressionAtInit;
         }
 
         byte[] payload() {
