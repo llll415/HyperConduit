@@ -127,7 +127,7 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
 
 ```json
 {
-  "modVersion": "1.2.0",
+  "modVersion": "1.3.0",
   "enabled": false,
   "upMbps": 0,
   "downMbps": 0,
