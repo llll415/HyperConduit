@@ -25,12 +25,15 @@ public final class CompressionAgent {
     private static final String PROPERTY = "io.hyperconduit.velocity.agent.compressionKey";
     private static final String CONNECTION = "com/velocitypowered/proxy/connection/MinecraftConnection";
     private static final String LOGIN = "com/velocitypowered/proxy/connection/client/AuthSessionHandler";
+    private static final String LENGTH_ENCODER = "com/velocitypowered/proxy/protocol/netty/MinecraftVarintLengthEncoder";
+    private static final int MAX_FRAME_LENGTH = 8 * 1024 * 1024;
     private static final String CHANNEL = "Lio/netty/channel/Channel;";
     private static final String HOOKS = "io/hyperconduit/velocity/agent/CompressionAgent";
     private static final AttributeKey<Boolean> BYPASS = AttributeKey.valueOf(HOOKS + ".bypass");
     private static final byte[] KEY = new byte[32];
     private static final AtomicBoolean BYPASS_LOGGED = new AtomicBoolean();
     private static final AtomicBoolean REJECTION_LOGGED = new AtomicBoolean();
+    private static final AtomicBoolean OVERSIZE_LOGGED = new AtomicBoolean();
     private static volatile boolean ready;
 
     private CompressionAgent() {}
@@ -45,14 +48,14 @@ public final class CompressionAgent {
             @Override
             public synchronized byte[] transform(ClassLoader loader, String name, Class<?> type,
                                                  ProtectionDomain domain, byte[] bytes) {
-                if (!CONNECTION.equals(name) && !LOGIN.equals(name)) return null;
+                if (!CONNECTION.equals(name) && !LOGIN.equals(name) && !LENGTH_ENCODER.equals(name)) return null;
                 try {
                     if (loader != CompressionAgent.class.getClassLoader()) {
                         throw new IllegalStateException("unsupported class loader");
                     }
                     byte[] patched = patch(name, bytes);
                     if (CONNECTION.equals(name)) connectionHook = true;
-                    else loginHook = true;
+                    if (LOGIN.equals(name)) loginHook = true;
                     return patched;
                 } catch (RuntimeException | LinkageError failure) {
                     System.err.println("[HyperConduit] Velocity Java agent 注入点不兼容：" + name);
@@ -81,6 +84,11 @@ public final class CompressionAgent {
         System.setProperty(PROPERTY, HexFormat.of().formatHex(KEY));
         ready = true;
         System.out.println("[HyperConduit] Velocity Java agent 注入成功。");
+        try {
+            Class.forName(LENGTH_ENCODER.replace('/', '.'), false, CompressionAgent.class.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError failure) {
+            System.err.println("[HyperConduit] Velocity 无压缩帧长度诊断不可用。");
+        }
     }
 
     static byte[] patch(String name, byte[] bytes) {
@@ -101,6 +109,24 @@ public final class CompressionAgent {
                             "io/netty/channel/ChannelHandlerContext", "channel", "()" + CHANNEL, true));
                     hook.add(new MethodInsnNode(Opcodes.INVOKESTATIC, HOOKS, "observe",
                             "(Lio/netty/handler/codec/haproxy/HAProxyMessage;" + CHANNEL + ")V", false));
+                    method.instructions.insert(instruction, hook);
+                    hooks++;
+                }
+            }
+        } else if (LENGTH_ENCODER.equals(name)) {
+            for (MethodNode method : node.methods) {
+                if (!method.name.equals("encode") || !method.desc.equals(
+                        "(Lio/netty/channel/ChannelHandlerContext;Lio/netty/buffer/ByteBuf;Ljava/util/List;)V")) continue;
+                for (AbstractInsnNode instruction : method.instructions.toArray()) {
+                    if (!(instruction instanceof MethodInsnNode call) || !call.owner.equals("io/netty/buffer/ByteBuf")
+                            || !call.name.equals("readableBytes") || !call.desc.equals("()I")) continue;
+                    InsnList hook = new InsnList();
+                    hook.add(new InsnNode(Opcodes.DUP));
+                    hook.add(new VarInsnNode(Opcodes.ALOAD, 1));
+                    hook.add(new MethodInsnNode(Opcodes.INVOKEINTERFACE,
+                            "io/netty/channel/ChannelHandlerContext", "channel", "()" + CHANNEL, true));
+                    hook.add(new MethodInsnNode(Opcodes.INVOKESTATIC, HOOKS, "checkFrameLength",
+                            "(I" + CHANNEL + ")V", false));
                     method.instructions.insert(instruction, hook);
                     hooks++;
                 }
@@ -168,10 +194,18 @@ public final class CompressionAgent {
     }
 
     public static int threshold(int configured, Channel channel) {
-        if (configured < 0 || !ready || !Boolean.TRUE.equals(channel.attr(BYPASS).get())) return configured;
-        if (BYPASS_LOGGED.compareAndSet(false, true)) {
+        if (!ready || !Boolean.TRUE.equals(channel.attr(BYPASS).get())) return configured;
+        if (configured >= 0 && BYPASS_LOGGED.compareAndSet(false, true)) {
             System.out.println("[HyperConduit] 已为一条协商到隧道压缩的连接跳过 Velocity 原版 Zlib。");
         }
         return -1;
+    }
+
+    public static void checkFrameLength(int length, Channel channel) {
+        if (length > MAX_FRAME_LENGTH && ready && Boolean.TRUE.equals(channel.attr(BYPASS).get())
+                && OVERSIZE_LOGGED.compareAndSet(false, true)) {
+            System.err.println("[HyperConduit] Velocity 无压缩出站帧超出长度限制："
+                    + length + " 字节，上限 " + MAX_FRAME_LENGTH + " 字节。");
+        }
     }
 }
