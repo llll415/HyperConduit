@@ -490,6 +490,11 @@ public final class VelocityTunnelController implements AutoCloseable {
         Path root = dataDirectory.resolve("hyperconduit").toAbsolutePath().normalize();
         Files.createDirectories(dataDirectory);
         Map<String, Object> values = SidecarTunnelProcess.serverConfig(config, endpoint, root);
+        boolean bridgeEnabled = values.containsKey("velocityCompressionKey");
+        if (!bridgeEnabled && !"none".equals(config.compressionAlgorithm)
+                && !("kanzi".equals(config.compressionAlgorithm) && "l0".equals(config.compressionPreset))) {
+            System.err.println(PREFIX + SidecarTunnelProcess.compressionBridgeUnavailable(config, endpoint));
+        }
         SidecarProcess child = SidecarProcess.startConfigured(
                 root.resolve("bin"),
                 root.resolve("launch"),
@@ -498,6 +503,15 @@ public final class VelocityTunnelController implements AutoCloseable {
                 dataDirectory,
                 Duration.ofMillis(config.connectTimeoutMs + 5_000L),
                 Duration.ofSeconds(2));
+        if (bridgeEnabled) {
+            child.ready().whenComplete((ready, failure) -> {
+                if (failure == null) {
+                    System.out.println(PREFIX + "已检测到 Velocity Java agent，隧道程序已启用压缩桥接。");
+                } else {
+                    System.err.println(PREFIX + "已检测到 Velocity Java agent，但隧道程序未就绪，压缩桥接未启用。");
+                }
+            });
+        }
         return new SidecarTunnelProcess(child);
     }
 

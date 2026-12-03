@@ -70,6 +70,20 @@ final class SidecarTunnelProcess implements TunnelProcess {
         return value;
     }
 
+    static String compressionBridgeUnavailable(VelocityConfig config, EndpointResolver.Endpoint endpoint) {
+        String reason;
+        if (!config.proxyProtocolV2Output) {
+            reason = "未启用 TCP Proxy Protocol v2 输出";
+        } else if (endpoint.target().getAddress() == null || !endpoint.target().getAddress().isLoopbackAddress()) {
+            reason = "桥接目标不是回环地址";
+        } else if (System.getProperty(AGENT_COMPRESSION_KEY_PROPERTY) == null) {
+            reason = "未检测到就绪的 Velocity Java agent";
+        } else {
+            reason = "Velocity Java agent 握手信息无效";
+        }
+        return reason + "，未启用压缩桥接，保留原版 Zlib 设置。";
+    }
+
     @Override
     public CompletableFuture<SidecarProcess.Ready> ready() {
         return process.ready();

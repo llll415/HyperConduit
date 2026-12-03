@@ -19,6 +19,7 @@ import java.security.MessageDigest;
 import java.security.ProtectionDomain;
 import java.security.SecureRandom;
 import java.util.HexFormat;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class CompressionAgent {
     private static final String PROPERTY = "io.hyperconduit.velocity.agent.compressionKey";
@@ -28,6 +29,8 @@ public final class CompressionAgent {
     private static final String HOOKS = "io/hyperconduit/velocity/agent/CompressionAgent";
     private static final AttributeKey<Boolean> BYPASS = AttributeKey.valueOf(HOOKS + ".bypass");
     private static final byte[] KEY = new byte[32];
+    private static final AtomicBoolean BYPASS_LOGGED = new AtomicBoolean();
+    private static final AtomicBoolean REJECTION_LOGGED = new AtomicBoolean();
     private static volatile boolean ready;
 
     private CompressionAgent() {}
@@ -35,7 +38,7 @@ public final class CompressionAgent {
     public static void premain(String arguments, Instrumentation instrumentation) {
         System.clearProperty(PROPERTY);
         new SecureRandom().nextBytes(KEY);
-        instrumentation.addTransformer(new ClassFileTransformer() {
+        class HooksTransformer implements ClassFileTransformer {
             private boolean connectionHook;
             private boolean loginHook;
 
@@ -50,17 +53,15 @@ public final class CompressionAgent {
                     byte[] patched = patch(name, bytes);
                     if (CONNECTION.equals(name)) connectionHook = true;
                     else loginHook = true;
-                    if (connectionHook && loginHook) {
-                        System.setProperty(PROPERTY, HexFormat.of().formatHex(KEY));
-                        ready = true;
-                    }
                     return patched;
                 } catch (RuntimeException | LinkageError failure) {
-                    System.err.println("[HyperConduit] Velocity 压缩注入点不兼容：" + name);
+                    System.err.println("[HyperConduit] Velocity Java agent 注入点不兼容：" + name);
                     return null;
                 }
             }
-        });
+        }
+        HooksTransformer transformer = new HooksTransformer();
+        instrumentation.addTransformer(transformer);
         // Resolve both targets without initialization before the plugin starts the tunnel.
         for (String target : new String[]{CONNECTION, LOGIN}) {
             try {
@@ -68,10 +69,18 @@ public final class CompressionAgent {
             } catch (ClassNotFoundException | LinkageError failure) {
                 ready = false;
                 System.clearProperty(PROPERTY);
-                System.err.println("[HyperConduit] Velocity 压缩注入未启用。");
+                System.err.println("[HyperConduit] 无法加载 Velocity Java agent 的注入目标（"
+                        + failure.getClass().getSimpleName() + "），保留原版 Zlib 设置。");
                 return;
             }
         }
+        if (!transformer.connectionHook || !transformer.loginHook) {
+            System.err.println("[HyperConduit] Velocity Java agent 注入不完整，保留原版 Zlib 设置。");
+            return;
+        }
+        System.setProperty(PROPERTY, HexFormat.of().formatHex(KEY));
+        ready = true;
+        System.out.println("[HyperConduit] Velocity Java agent 注入成功。");
     }
 
     static byte[] patch(String name, byte[] bytes) {
@@ -130,7 +139,10 @@ public final class CompressionAgent {
         for (var tlv : message.tlvs()) {
             if (Byte.toUnsignedInt(tlv.typeByteValue()) != 0xe0) continue;
             var content = tlv.content();
-            if (marker != null || content.readableBytes() != 33 || content.getByte(content.readerIndex()) != 1) return;
+            if (marker != null || content.readableBytes() != 33 || content.getByte(content.readerIndex()) != 1) {
+                logRejectedMarker();
+                return;
+            }
             marker = new byte[32];
             content.getBytes(content.readerIndex() + 1, marker);
         }
@@ -141,13 +153,25 @@ public final class CompressionAgent {
             String input = "HyperConduit velocity compression v1\n" + peer.getPort() + "\n" + local.getPort();
             if (MessageDigest.isEqual(marker, mac.doFinal(input.getBytes(StandardCharsets.US_ASCII)))) {
                 channel.attr(BYPASS).set(true);
+            } else {
+                logRejectedMarker();
             }
         } catch (java.security.GeneralSecurityException ignored) {
-            // Preserve Velocity's configured threshold if authentication is unavailable.
+            logRejectedMarker();
+        }
+    }
+
+    private static void logRejectedMarker() {
+        if (REJECTION_LOGGED.compareAndSet(false, true)) {
+            System.err.println("[HyperConduit] Velocity 压缩桥接标记验证失败，该连接保留原版 Zlib 设置。");
         }
     }
 
     public static int threshold(int configured, Channel channel) {
-        return ready && Boolean.TRUE.equals(channel.attr(BYPASS).get()) ? -1 : configured;
+        if (configured < 0 || !ready || !Boolean.TRUE.equals(channel.attr(BYPASS).get())) return configured;
+        if (BYPASS_LOGGED.compareAndSet(false, true)) {
+            System.out.println("[HyperConduit] 已为一条协商到隧道压缩的连接跳过 Velocity 原版 Zlib。");
+        }
+        return -1;
     }
 }
