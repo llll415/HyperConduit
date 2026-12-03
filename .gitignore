@@ -25,6 +25,9 @@ logs/
 /HY2CORE_PLAN.md
 /docs/HY2CORE_ACCEPTANCE.md
 
+# Offline experiments that are not part of any build.
+/sidecar/experiments/
+
 # Local scratch files, editor leftovers and OS metadata.
 /.opencode/
 /opencode/

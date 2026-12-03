@@ -159,7 +159,7 @@ func openServer(parent context.Context, raw config.Config) (*Endpoint, error) {
 		}
 		velocityCompressionKey = decoded
 	}
-	outbound := &fixedOutbound{ctx: ctx, target: c.Target, timeout: time.Duration(c.ConnectTimeoutMS) * time.Millisecond, conns: conns, status: status, bridgeToken: c.BridgeToken, proxyOutput: c.ProxyProtocolV2Output, velocityCompressionKey: velocityCompressionKey}
+	outbound := &fixedOutbound{ctx: ctx, target: c.Target, timeout: time.Duration(c.ConnectTimeoutMS) * time.Millisecond, conns: conns, status: status, bridgeToken: c.BridgeToken, proxyOutput: c.ProxyProtocolV2Output, velocityCompressionKey: velocityCompressionKey, velocityCompressionPort: c.VelocityCompressionPort}
 	s, err := server.NewServer(&server.Config{
 		Conn:      pc,
 		TLSConfig: serverTLS,

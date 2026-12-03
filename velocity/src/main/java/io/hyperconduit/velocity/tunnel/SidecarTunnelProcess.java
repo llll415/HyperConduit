@@ -17,7 +17,7 @@ import java.util.regex.Pattern;
 final class SidecarTunnelProcess implements TunnelProcess {
 
     /**
-     * JVM system property published by the local HyperConduit agent after both injection points
+     * JVM system property published after the login hook and control listener
      * are ready. The value is a random 32-byte key as 64 hex characters. It is never read from
      * disk or the command line, and it must never be logged or echoed back.
      */
@@ -35,16 +35,16 @@ final class SidecarTunnelProcess implements TunnelProcess {
     /**
      * Builds the private server JSON handed to the sidecar.
      *
-     * <p>The local agent's Zlib bypass key is additive and only included when the Proxy Protocol
-     * v2 output path is active, the fixed TCP target is loopback, and the system property is a
-     * well-formed 64-hex key. Without a mounted agent the key is simply absent, so the sidecar
-     * keeps the original Zlib behavior. The key value is never logged.</p>
+     * <p>The local agent's control endpoint is included only for loopback targets when the agent
+     * publishes a valid port and key. The key value is never logged.</p>
      */
     static Map<String, Object> serverConfig(VelocityConfig config, EndpointResolver.Endpoint endpoint,
                                             Path stateDirectory) {
         Map<String, Object> values = TunnelSettings.serverConfig(config, endpoint, stateDirectory);
         String key = agentCompressionKey(config, endpoint, System::getProperty);
-        if (key != null) {
+        int port = agentControlPort();
+        if (key != null && port != 0) {
+            values.put("velocityCompressionPort", port);
             values.put("velocityCompressionKey", key);
         }
         return values;
@@ -56,7 +56,7 @@ final class SidecarTunnelProcess implements TunnelProcess {
      */
     static String agentCompressionKey(VelocityConfig config, EndpointResolver.Endpoint endpoint,
                                       Function<String, String> property) {
-        if (config == null || endpoint == null || property == null || !config.proxyProtocolV2Output) {
+        if (config == null || endpoint == null || property == null) {
             return null;
         }
         InetAddress target = endpoint.target().getAddress();
@@ -72,16 +72,23 @@ final class SidecarTunnelProcess implements TunnelProcess {
 
     static String compressionBridgeUnavailable(VelocityConfig config, EndpointResolver.Endpoint endpoint) {
         String reason;
-        if (!config.proxyProtocolV2Output) {
-            reason = "未启用 TCP Proxy Protocol v2 输出";
-        } else if (endpoint.target().getAddress() == null || !endpoint.target().getAddress().isLoopbackAddress()) {
+        if (endpoint.target().getAddress() == null || !endpoint.target().getAddress().isLoopbackAddress()) {
             reason = "桥接目标不是回环地址";
         } else if (System.getProperty(AGENT_COMPRESSION_KEY_PROPERTY) == null) {
             reason = "未检测到就绪的 Velocity Java agent";
         } else {
-            reason = "Velocity Java agent 握手信息无效";
+            reason = "Velocity Java agent 压缩登记信息无效";
         }
         return reason + "，未启用压缩桥接，保留原版 Zlib 设置。";
+    }
+
+    private static int agentControlPort() {
+        try {
+            int port = Integer.parseInt(System.getProperty(AGENT_COMPRESSION_KEY_PROPERTY + ".port", ""));
+            return port > 0 && port <= 65535 ? port : 0;
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
     }
 
     @Override

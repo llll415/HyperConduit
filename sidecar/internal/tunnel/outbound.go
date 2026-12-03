@@ -120,8 +120,9 @@ type fixedOutbound struct {
 	bridgeToken string
 	proxyOutput bool
 	// velocityCompressionKey is the decoded HMAC key for the optional Velocity
-	// PPv2 TLV. It is nil unless the administrator configured the feature.
-	velocityCompressionKey []byte
+	// control channel. It is nil when the agent is unavailable.
+	velocityCompressionKey  []byte
+	velocityCompressionPort int
 }
 
 func (o *fixedOutbound) TCP(request string) (net.Conn, error) {
@@ -175,8 +176,11 @@ func (o *fixedOutbound) dial(ctx context.Context, request string) (net.Conn, err
 	// handed back, so the target never sees game data first. Configuration
 	// validation keeps this mutually exclusive with the bridge preface; if a
 	// failure occurs the connection is discarded rather than downgraded.
+	if info, ok := observe.StreamFromContext(ctx); ok && o.velocityCompressionPort != 0 {
+		registerVelocityCompression(ctx, owned, info, o.velocityCompressionKey, o.velocityCompressionPort)
+	}
 	if o.proxyOutput {
-		if err := writeProxyV2OutputWithKey(ctx, owned, o.velocityCompressionKey); err != nil {
+		if err := writeProxyV2Output(ctx, owned); err != nil {
 			_ = owned.Close()
 			return nil, classifyProxyOutputError(err)
 		}

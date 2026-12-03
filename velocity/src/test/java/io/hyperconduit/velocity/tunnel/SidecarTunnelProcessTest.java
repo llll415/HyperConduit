@@ -25,11 +25,13 @@ class SidecarTunnelProcessTest {
     @BeforeEach
     void clearBefore() {
         System.clearProperty(KEY_PROPERTY);
+        System.clearProperty(KEY_PROPERTY + ".port");
     }
 
     @AfterEach
     void clearAfter() {
         System.clearProperty(KEY_PROPERTY);
+        System.clearProperty(KEY_PROPERTY + ".port");
     }
 
     @Test
@@ -37,11 +39,13 @@ class SidecarTunnelProcessTest {
         VelocityConfig config = new VelocityConfig();
         config.proxyProtocolV2Output = true;
         System.setProperty(KEY_PROPERTY, VALID_KEY);
+        System.setProperty(KEY_PROPERTY + ".port", "12345");
         try {
             Map<String, Object> values = SidecarTunnelProcess.serverConfig(config, loopback(), root);
             assertEquals(VALID_KEY, values.get("velocityCompressionKey"));
         } finally {
             System.clearProperty(KEY_PROPERTY);
+        System.clearProperty(KEY_PROPERTY + ".port");
         }
     }
 
@@ -60,7 +64,7 @@ class SidecarTunnelProcessTest {
     }
 
     @Test
-    void agentKeyIsPassedOnlyForPpv2OutputToALoopbackTarget() throws Exception {
+    void agentKeyWorksWithOrWithoutProxyOutputOnLoopback() throws Exception {
         VelocityConfig config = new VelocityConfig();
         config.proxyProtocolV2Output = true;
 
@@ -68,7 +72,7 @@ class SidecarTunnelProcessTest {
                 config, loopback(), property(VALID_KEY)));
 
         config.proxyProtocolV2Output = false;
-        assertNull(SidecarTunnelProcess.agentCompressionKey(
+        assertEquals(VALID_KEY, SidecarTunnelProcess.agentCompressionKey(
                 config, loopback(), property(VALID_KEY)));
         assertFalse(SidecarTunnelProcess.serverConfig(config, loopback(), root)
                 .containsKey("velocityCompressionKey"));

@@ -1227,6 +1227,7 @@ func TestVelocityCompressionKeyValidation(t *testing.T) {
 		KeyFile:                "key.pem",
 		ProxyProtocolV2Output:  true,
 		VelocityCompressionKey: valid,
+		VelocityCompressionPort: 12345,
 	}
 	got := normalizeOK(t, base, ModeServer)
 	if got.VelocityCompressionKey != valid {
@@ -1235,7 +1236,7 @@ func TestVelocityCompressionKeyValidation(t *testing.T) {
 
 	// Hexadecimal is case-insensitive.
 	upper := Config{Target: base.Target, CertFile: base.CertFile, KeyFile: base.KeyFile,
-		ProxyProtocolV2Output: true, VelocityCompressionKey: strings.Repeat("AB", 32)}
+		ProxyProtocolV2Output: true, VelocityCompressionPort: 12345, VelocityCompressionKey: strings.Repeat("AB", 32)}
 	normalizeOK(t, upper, ModeServer)
 
 	tests := []struct {
@@ -1245,18 +1246,18 @@ func TestVelocityCompressionKeyValidation(t *testing.T) {
 	}{
 		{
 			name:    "short key",
-			cfg:     Config{Target: base.Target, CertFile: base.CertFile, KeyFile: base.KeyFile, ProxyProtocolV2Output: true, VelocityCompressionKey: "ab"},
+			cfg:     Config{Target: base.Target, CertFile: base.CertFile, KeyFile: base.KeyFile, VelocityCompressionPort: 12345, VelocityCompressionKey: "ab"},
 			wantErr: "velocityCompressionKey: must be 64 hexadecimal characters",
 		},
 		{
 			name:    "non hexadecimal key",
-			cfg:     Config{Target: base.Target, CertFile: base.CertFile, KeyFile: base.KeyFile, ProxyProtocolV2Output: true, VelocityCompressionKey: strings.Repeat("zz", 32)},
+			cfg:     Config{Target: base.Target, CertFile: base.CertFile, KeyFile: base.KeyFile, VelocityCompressionPort: 12345, VelocityCompressionKey: strings.Repeat("zz", 32)},
 			wantErr: "velocityCompressionKey: must be 64 hexadecimal characters",
 		},
 		{
-			name:    "requires proxy output",
+			name:    "requires control port",
 			cfg:     Config{Target: base.Target, CertFile: base.CertFile, KeyFile: base.KeyFile, VelocityCompressionKey: valid},
-			wantErr: "velocityCompressionKey: requires proxyProtocolV2Output",
+			wantErr: "velocityCompressionPort: invalid control port",
 		},
 		{
 			name: "cannot combine with bridge token",
@@ -1305,7 +1306,8 @@ func TestVelocityCompressionKeyLoadServer(t *testing.T) {
 		"target":"example.com:25565",
 		"certFile":"cert.pem",
 		"keyFile":"key.pem",
-		"proxyProtocolV2Output":true,
+		"proxyProtocolV2Output":false,
+		"velocityCompressionPort":12345,
 		"velocityCompressionKey":%q
 	}`, valid))
 	cfg, err := Load(path, ModeServer)

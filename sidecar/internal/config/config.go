@@ -110,15 +110,10 @@ type Config struct {
 	// BridgeToken, which uses the private HCMETA01 preface instead.
 	ProxyProtocolV2Output bool `json:"proxyProtocolV2Output"`
 
-	// VelocityCompressionKey is a server-only HMAC key (exactly 32 bytes as 64
-	// hexadecimal characters) used only with ProxyProtocolV2Output. When set,
-	// a bridge stream that actually negotiated an effective compression
-	// algorithm also carries a PROXY protocol v2 TLV (type 0xe0) proving to a
-	// downstream Velocity agent that this TCP stream is compressed. It is never
-	// emitted without the key, never with bridgeToken, and only when both the
-	// bridge connection endpoints are loopback. The value is a credential and
-	// is never logged or echoed in an error.
-	VelocityCompressionKey string `json:"velocityCompressionKey"`
+	// The optional loopback control endpoint and its 32-byte hexadecimal HMAC key.
+	// These are independent of the PROXY protocol header and must not be logged.
+	VelocityCompressionKey  string `json:"velocityCompressionKey"`
+	VelocityCompressionPort int    `json:"velocityCompressionPort"`
 
 	// tcpAllowedPresent records whether the on-disk JSON contained the server-only
 	// tcpAllowed key. Client mode rejects its presence even when the value is false,
@@ -273,7 +268,7 @@ func (c Config) normalizeClient() (Config, error) {
 	if c.proxyProtocolV2OutputPresent || c.ProxyProtocolV2Output {
 		return Config{}, errors.New("proxyProtocolV2Output: only available in server mode")
 	}
-	if c.velocityCompressionKeyPresent || c.VelocityCompressionKey != "" {
+	if c.velocityCompressionKeyPresent || c.VelocityCompressionKey != "" || c.VelocityCompressionPort != 0 {
 		return Config{}, errors.New("velocityCompressionKey: only available in server mode")
 	}
 
@@ -342,14 +337,16 @@ func (c Config) normalizeServer() (Config, error) {
 	if c.ProxyProtocolV2Output && c.BridgeToken != "" {
 		return Config{}, errors.New("proxyProtocolV2Output: cannot be combined with bridgeToken")
 	}
+	if c.VelocityCompressionPort != 0 && c.VelocityCompressionKey == "" {
+		return Config{}, errors.New("velocityCompressionPort: requires velocityCompressionKey")
+	}
 	if c.VelocityCompressionKey != "" {
-		// The key is only meaningful inside a PROXY v2 header, so it cannot be
-		// combined with the private bridge preface, which replaces that header.
+		// The control endpoint is only used by the Velocity bridge.
 		if c.BridgeToken != "" {
 			return Config{}, errors.New("velocityCompressionKey: cannot be combined with bridgeToken")
 		}
-		if !c.ProxyProtocolV2Output {
-			return Config{}, errors.New("velocityCompressionKey: requires proxyProtocolV2Output")
+		if c.VelocityCompressionPort < 1 || c.VelocityCompressionPort > 65535 {
+			return Config{}, errors.New("velocityCompressionPort: invalid control port")
 		}
 		if len(c.VelocityCompressionKey) != 64 {
 			return Config{}, errors.New("velocityCompressionKey: must be 64 hexadecimal characters")
