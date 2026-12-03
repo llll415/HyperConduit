@@ -85,7 +85,7 @@ hyperconduit tunnel proxyprotocol input|output on|off
 
 压缩默认关闭。`hyperconduit tunnel config` 可设置 `compressionAlgorithm`、`compressionPreset` 和 `compressionMinBytes`，重启隧道程序后生效。上下行跟随主机；客户端需支持所选算法及预设。状态命令可查看实际协商结果、压缩率、QUIC RTT P95 和本端编解码 P95。
 
-使用 `./gradlew :velocity:build :velocity-agent:build` 构建插件和独立 agent。agent 不放入 `plugins/`，通过 JVM 参数加载，例如 `java -javaagent:hyperconduit-velocity-agent-1.2.1.jar -jar velocity.jar`。Velocity 4.3.1-45（Java 25）已通过离线字节码校验，并使用带扩展帧支持的 NeoForge 客户端实测进服。客户端包应从 NeoForge 主线构建。
+使用 `./gradlew :velocity:build :velocity-agent:build` 构建插件和独立 agent。agent 不放入 `plugins/`，通过 JVM 参数加载，例如 `java -javaagent:hyperconduit-velocity-agent-1.3.0.jar -jar velocity.jar`。Velocity 4.3.1-45（Java 25）已通过离线字节码校验，并使用带扩展帧支持的 NeoForge 客户端实测进服。客户端包应从 NeoForge 主线构建。
 
 Agent 只对已通过回环登记且实际协商到压缩的 HC 连接跳过 Velocity 的 `Set Compression`，不依赖 TCP Proxy Protocol v2 输出。普通 TCP、Kanzi L0、未挂 agent 或未通过登记验证的连接仍使用 Velocity 原有的压缩设置。Velocity 到后端的压缩不受影响。
 
@@ -189,7 +189,7 @@ Brutal 的“目标速率”是协商后的基础值，丢包补偿可能让实�
 
 ```json
 {
-  "modVersion": "1.2.1",
+  "modVersion": "1.3.0",
   "enabled": false,
   "upMbps": 0,
   "downMbps": 0,
