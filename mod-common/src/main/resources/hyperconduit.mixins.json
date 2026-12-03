@@ -19,6 +19,7 @@
     "client.ServerEntryMixin",
     "client.MultiplayerDiscoveryMixin",
     "client.ConnectionClientMixin",
+    "client.TunnelFrameDecoderMixin",
     "client.ConnectScreenTransportMixin",
     "client.IntegratedServerLanFailureMixin"
   ],
