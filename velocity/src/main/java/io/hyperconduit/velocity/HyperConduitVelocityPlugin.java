@@ -43,7 +43,7 @@ import java.util.Objects;
 @Plugin(
         id = "hyperconduit",
         name = "HyperConduit",
-        version = "1.2.1",
+        version = "1.3.0",
         description = "QUIC/Hysteria 2 transport for Minecraft behind a Velocity proxy",
         authors = {"HyperConduit"},
         dependencies = @Dependency(id = "packetevents"))
