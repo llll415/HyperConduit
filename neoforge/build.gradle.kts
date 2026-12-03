@@ -2,7 +2,7 @@ import java.util.zip.ZipFile
 import java.security.MessageDigest
 
 // NeoForge entrypoint module: a thin shell around mod-common.
-// The jar bundles mod-common, the reference core, and the sidecar platform matrix so that
+// The jar bundles mod-common and the sidecar platform matrix so that
 // NeoForge's mod list sees a single self-contained artifact.
 plugins {
     `java-library`
@@ -11,12 +11,10 @@ plugins {
 
 dependencies {
     implementation(project(":mod-common"))
-    implementation(project(":core"))
     implementation(project(":sidecar-runtime"))
 
     compileOnly("org.spongepowered:mixin:0.8.7")
 
-    testImplementation(project(":core"))
     // Test-only: inspect the compiled command path without loading Minecraft classes.
     testImplementation("org.ow2.asm:asm:9.7.1")
 }
@@ -46,7 +44,6 @@ neoForge {
             sourceSet(sourceSets.main.get())
             sourceSet(project(":mod-common").sourceSets.main.get())
             sourceSet(project(":sidecar-runtime").sourceSets.main.get())
-            sourceSet(project(":core").sourceSets.main.get())
         }
     }
 }
@@ -61,14 +58,10 @@ tasks.withType<org.gradle.jvm.tasks.Jar>().matching { it.name == "jar" }.configu
     isReproducibleFileOrder = true
 
     dependsOn(project(":mod-common").tasks.named("jar"))
-    dependsOn(project(":core").tasks.named("jar"))
     dependsOn(project(":sidecar-runtime").tasks.named("jar"))
 
     from({
         zipTree(project(":mod-common").tasks.named("jar").get().outputs.files.singleFile)
-    })
-    from({
-        zipTree(project(":core").tasks.named("jar").get().outputs.files.singleFile)
     })
     from({
         zipTree(project(":sidecar-runtime").tasks.named("jar").get().outputs.files.singleFile)

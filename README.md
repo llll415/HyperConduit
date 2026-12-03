@@ -407,7 +407,7 @@ jar 默认包含以下五个平台的无 CGO 程序（`io/hyperconduit/sidecar/b
 - `:sidecar-runtime`：二进制提取与校验、私有临时配置、子进程生命周期、桥接前言校验、指标解析。
 - `:mod-common`：配置、能力发现、连接前选择界面，以及客户端/服务端 Mixin。
 - `:neoforge`：NeoForge 入口、设置与信任管理界面、`F3` 叠加层、服务端命令。
-- `:core`：旧版 `v0.1.1` 的 Java 传输实现，仅作参考保留，不再承载联机。
+- `:core`：旧版 `v0.1.1` 的 Java 传输实现，保留源码和独立测试，不作为 NeoForge 的依赖，也不打进 Mod jar。
 
 构建需要 **JDK 21** 和 **Go 1.26**（默认使用 `PATH` 中的 `go`，可用 `-PsidecarGo=<路径>` 指定）：
 
