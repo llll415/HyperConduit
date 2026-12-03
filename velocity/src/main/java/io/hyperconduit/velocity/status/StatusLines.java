@@ -60,7 +60,17 @@ public final class StatusLines {
             TelemetrySnapshot.Connection metrics =
                     snapshot.connections().get(match.bridge().connectionId());
             lines.add(PREFIX + "[" + player.name() + "] 隧道 源 "
-                    + match.bridge().peerAddress() + " | " + TelemetryText.describe(metrics));
+                    + match.bridge().peerAddress()
+                    + " | " + TelemetryText.compressionLabel(metrics)
+                    + " | " + TelemetryText.describe(metrics));
+            String ratio = TelemetryText.compressionRatio(metrics, false);
+            if (ratio != null) {
+                lines.add(PREFIX + "[" + player.name() + "] 压缩率：" + ratio);
+            }
+            String codec = TelemetryText.codecP95(metrics, false);
+            if (codec != null) {
+                lines.add(PREFIX + "[" + player.name() + "] 编解码 P95：" + codec);
+            }
         }
         lines.add(PREFIX + "总计 | 隧道 " + tunnels + " | 未识别 " + unknown);
         return lines;
@@ -74,6 +84,8 @@ public final class StatusLines {
             return "已禁用";
         }
         return "已启用 | " + (runningConfig.disableBrutal ? "Brutal 禁用" : "允许协商 Brutal")
-                + " | TCP 始终开放（不可关闭）";
+                + " | TCP 始终开放（不可关闭）"
+                + " | " + CompressionText.describe(
+                        runningConfig.compressionAlgorithm, runningConfig.compressionPreset);
     }
 }

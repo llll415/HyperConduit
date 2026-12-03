@@ -172,6 +172,13 @@ type StreamContext struct {
 	ConnectionID uint64
 	StreamID     int64
 	RemoteAddr   string
+
+	// CompressionAlgorithm and CompressionPreset are the per-stream result of
+	// the optional HyperConduit stream layer. They are empty for a legacy or
+	// uncompressed stream, so callers that only know the old three fields keep
+	// working unchanged.
+	CompressionAlgorithm string
+	CompressionPreset    string
 }
 
 type streamContextKey struct{}

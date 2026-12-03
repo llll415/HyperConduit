@@ -81,6 +81,14 @@ hyperconduit tunnel proxyprotocol input|output on|off
 
 其中不带方向的 `proxyprotocol on|off` 与主线一致，控制 FRP 输入。可配置带宽、拥塞控制、口令、禁用 Brutal、超时、连接上限、可信来源及协议头输入/输出；`enabled` 与无效的 `disableVanillaTcp` 通过文件管理。配置修改直接读盘并原子保存，不自动重启；`restart` 会断开 HC 隧道连接，但不操作其他 TCP 连接。未运行时 `restart` 不会启动隧道程序，首次启用或启动失败后的恢复需要重启代理。口令查询不回显原文，但通过命令输入口令仍可能被 Velocity 或其他插件记录，建议直接编辑配置文件。
 
+### 隧道压缩与可选 Java agent
+
+压缩默认关闭。`hyperconduit tunnel config` 可设置 `compressionAlgorithm`、`compressionPreset` 和 `compressionMinBytes`，重启隧道程序后生效。上下行跟随主机；客户端需支持所选算法及预设。状态命令可查看实际协商结果、压缩率、QUIC RTT P95 和本端编解码 P95。
+
+使用 `./gradlew :velocity:build :velocity-agent:build` 构建插件和独立 agent。agent 不放入 `plugins/`，通过 JVM 参数加载，例如 `java -javaagent:hyperconduit-velocity-agent-1.1.0.jar -jar velocity.jar`。此实验注入点已对 Velocity 4.3.1-45（Java 25）做字节码验证，尚未验证实机登录。
+
+启用 TCP Proxy Protocol v2 输出时，agent 只对经回环桥接验证且实际协商到压缩的 HC 连接跳过 Velocity 的 `Set Compression`。普通 TCP、Kanzi L0、未挂 agent 或标记未通过验证的连接仍使用 Velocity 原有的压缩设置。Velocity 到后端的压缩不受影响。
+
 ## 安装与使用
 
 ### 安装

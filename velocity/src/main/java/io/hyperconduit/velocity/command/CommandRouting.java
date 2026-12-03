@@ -3,6 +3,8 @@ package io.hyperconduit.velocity.command;
 import java.util.List;
 import java.util.Locale;
 
+import io.hyperconduit.velocity.config.VelocityConfig;
+
 /**
  * Pure top-level command routing and tab-completion.
  *
@@ -46,6 +48,14 @@ public final class CommandRouting {
     }
 
     public static List<String> suggest(String[] args) {
+        return suggest(args, null);
+    }
+
+    /**
+     * Tab completion with an optional on-disk configuration. The preset list follows the
+     * currently selected algorithm; without a configuration every known preset is offered.
+     */
+    public static List<String> suggest(String[] args, VelocityConfig config) {
         if (args == null || args.length == 0) {
             return List.of("status", "watch", "tunnel");
         }
@@ -83,7 +93,7 @@ public final class CommandRouting {
         if (args.length == 4) {
             if (sub.equals("config")) {
                 return TunnelConfigKey.fromKey(args[2])
-                        .map(TunnelConfigKey::valueSuggestions)
+                        .map(key -> key.valueSuggestions(config))
                         .orElse(List.of());
             }
             if (sub.equals("proxyprotocol")) {

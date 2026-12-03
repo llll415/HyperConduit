@@ -34,16 +34,20 @@ public final class PacketEventsStatusListener extends PacketListenerAbstract {
             if (event.getPacketType() != PacketType.Status.Server.RESPONSE) {
                 return;
             }
-            JsonObject declaration = StatusDeclaration.fromRunning(runningConfig.get());
+            VelocityConfig running = runningConfig.get();
+            JsonObject declaration = StatusDeclaration.fromRunning(running);
             if (declaration == null) {
                 return;
             }
+            // Use the same running snapshot for the policy and its sibling compression
+            // declaration, so they can never come from different restarts.
+            JsonObject compression = StatusDeclaration.compressionFromRunning(running);
             WrapperStatusServerResponse response = new WrapperStatusServerResponse(event);
             JsonObject status = response.getComponent();
             if (status == null) {
                 return;
             }
-            response.setComponent(StatusJson.augment(status, declaration));
+            response.setComponent(StatusJson.augment(status, declaration, compression));
         } catch (RuntimeException | LinkageError unavailable) {
             // Status augmentation is advisory. Never fail or replace the
             // original status response because PacketEvents is unavailable.

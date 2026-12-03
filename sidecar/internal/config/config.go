@@ -3,6 +3,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/llll415/HyperConduit/sidecar/internal/compress"
 	"github.com/llll415/HyperConduit/sidecar/internal/privatefile"
 )
 
@@ -60,6 +62,26 @@ type Config struct {
 	UpMbps           uint64 `json:"upMbps"`
 	DownMbps         uint64 `json:"downMbps"`
 	DisableBrutal    bool   `json:"disableBrutal"`
+	// CompressionAlgorithm and CompressionPreset select the per-stream
+	// compression layer. They are host-only: in client mode the fields are
+	// accepted but ignored, because the host decides and the client only
+	// declares support. "none" keeps the legacy byte stream. zstd supports
+	// fast/balanced/better/best; lz4 supports fast and hc1..hc9; s2 supports
+	// fast/better/best; lzma2 supports fast (HashTable4) and better
+	// (BinaryTree); brotli supports every real encoder quality q0..q11; kanzi
+	// supports the ten CLI levels l0..l9 and defaults to l3.
+	CompressionAlgorithm string `json:"compressionAlgorithm"`
+	CompressionPreset    string `json:"compressionPreset"`
+	// CompressionMinBytes is the host-only block threshold. Blocks smaller than
+	// this value are sent raw; 0 disables the size check. It is validated to
+	// [0, compress.MaxBlock] and defaults to compress.DefaultMinBytes when the
+	// key is absent. In client mode it is accepted but ignored: the host
+	// decision from the authenticated handshake is authoritative.
+	CompressionMinBytes int `json:"compressionMinBytes"`
+	// CompressionMinBytesSet distinguishes an explicit zero from an omitted
+	// field when a Config is constructed directly instead of loaded from JSON.
+	// Load sets it from key presence; JSON never carries this helper field.
+	CompressionMinBytesSet bool `json:"-"`
 	// TCPAllowed is a server-only snapshot of whether the public Minecraft TCP
 	// listener is alive. The sidecar itself has no public TCP listener, so an
 	// independent CLI defaults this to false.
@@ -88,6 +110,16 @@ type Config struct {
 	// BridgeToken, which uses the private HCMETA01 preface instead.
 	ProxyProtocolV2Output bool `json:"proxyProtocolV2Output"`
 
+	// VelocityCompressionKey is a server-only HMAC key (exactly 32 bytes as 64
+	// hexadecimal characters) used only with ProxyProtocolV2Output. When set,
+	// a bridge stream that actually negotiated an effective compression
+	// algorithm also carries a PROXY protocol v2 TLV (type 0xe0) proving to a
+	// downstream Velocity agent that this TCP stream is compressed. It is never
+	// emitted without the key, never with bridgeToken, and only when both the
+	// bridge connection endpoints are loopback. The value is a credential and
+	// is never logged or echoed in an error.
+	VelocityCompressionKey string `json:"velocityCompressionKey"`
+
 	// tcpAllowedPresent records whether the on-disk JSON contained the server-only
 	// tcpAllowed key. Client mode rejects its presence even when the value is false,
 	// so a server-only field is never silently accepted by a client config.
@@ -100,6 +132,9 @@ type Config struct {
 	// proxyProtocolV2OutputPresent records whether the on-disk JSON contained the
 	// server-only output switch, so client mode rejects it even when false.
 	proxyProtocolV2OutputPresent bool
+	// velocityCompressionKeyPresent records whether the on-disk JSON contained
+	// the server-only HMAC key, so client mode rejects it even when empty.
+	velocityCompressionKeyPresent bool
 }
 
 // Load reads a strict JSON configuration file, applies defaults, and validates
@@ -138,6 +173,8 @@ func Load(path, mode string) (Config, error) {
 	_, cfg.proxyProtocolV2Present = present["proxyProtocolV2"]
 	_, cfg.proxyProtocolTrustedSourcesPresent = present["proxyProtocolTrustedSources"]
 	_, cfg.proxyProtocolV2OutputPresent = present["proxyProtocolV2Output"]
+	_, cfg.velocityCompressionKeyPresent = present["velocityCompressionKey"]
+	_, cfg.CompressionMinBytesSet = present["compressionMinBytes"]
 
 	return cfg.Normalize(mode)
 }
@@ -236,6 +273,9 @@ func (c Config) normalizeClient() (Config, error) {
 	if c.proxyProtocolV2OutputPresent || c.ProxyProtocolV2Output {
 		return Config{}, errors.New("proxyProtocolV2Output: only available in server mode")
 	}
+	if c.velocityCompressionKeyPresent || c.VelocityCompressionKey != "" {
+		return Config{}, errors.New("velocityCompressionKey: only available in server mode")
+	}
 
 	return c, nil
 }
@@ -302,6 +342,22 @@ func (c Config) normalizeServer() (Config, error) {
 	if c.ProxyProtocolV2Output && c.BridgeToken != "" {
 		return Config{}, errors.New("proxyProtocolV2Output: cannot be combined with bridgeToken")
 	}
+	if c.VelocityCompressionKey != "" {
+		// The key is only meaningful inside a PROXY v2 header, so it cannot be
+		// combined with the private bridge preface, which replaces that header.
+		if c.BridgeToken != "" {
+			return Config{}, errors.New("velocityCompressionKey: cannot be combined with bridgeToken")
+		}
+		if !c.ProxyProtocolV2Output {
+			return Config{}, errors.New("velocityCompressionKey: requires proxyProtocolV2Output")
+		}
+		if len(c.VelocityCompressionKey) != 64 {
+			return Config{}, errors.New("velocityCompressionKey: must be 64 hexadecimal characters")
+		}
+		if _, err := hex.DecodeString(c.VelocityCompressionKey); err != nil {
+			return Config{}, errors.New("velocityCompressionKey: must be 64 hexadecimal characters")
+		}
+	}
 
 	return c, nil
 }
@@ -315,6 +371,18 @@ func (c Config) withDefaults() Config {
 	}
 	if c.Congestion == "" {
 		c.Congestion = defaultCongestion
+	}
+	if c.CompressionAlgorithm == "" {
+		c.CompressionAlgorithm = compress.AlgorithmNone
+	}
+	if compress.IsCompressed(c.CompressionAlgorithm) && c.CompressionPreset == "" {
+		c.CompressionPreset = compress.DefaultPreset(c.CompressionAlgorithm)
+	}
+	if !compress.IsCompressed(c.CompressionAlgorithm) {
+		c.CompressionPreset = ""
+	}
+	if !c.CompressionMinBytesSet && c.CompressionMinBytes == 0 {
+		c.CompressionMinBytes = compress.DefaultMinBytes
 	}
 	if c.MaxConnections == 0 {
 		c.MaxConnections = defaultMaxConnections
@@ -337,6 +405,13 @@ func (c Config) withDefaults() Config {
 func (c Config) validateCommon() error {
 	if c.Congestion != "bbr" && c.Congestion != "reno" {
 		return errors.New("congestion: must be bbr or reno")
+	}
+	if _, err := compress.ParseDecision(c.CompressionAlgorithm, c.CompressionPreset); err != nil {
+		// The fixed message names the fields only; values are never echoed.
+		return errors.New("compressionAlgorithm/compressionPreset: invalid value")
+	}
+	if err := compress.ValidateMinBytes(c.CompressionMinBytes); err != nil {
+		return errors.New("compressionMinBytes: must be between 0 and 65536")
 	}
 	if c.MaxConnections < 1 || c.MaxConnections > 4096 {
 		return errors.New("maxConnections: must be between 1 and 4096")
@@ -524,4 +599,15 @@ func (c Config) UpBytesPerSecond() uint64 {
 // DownBytesPerSecond returns the configured download bandwidth in bytes per second.
 func (c Config) DownBytesPerSecond() uint64 {
 	return c.DownMbps * 1_000_000 / 8
+}
+
+// CompressionDecision returns the canonical host compression decision. The
+// configuration is already validated, so the fallback only protects callers
+// that construct Config values directly.
+func (c Config) CompressionDecision() compress.Decision {
+	d, err := compress.ParseDecision(c.CompressionAlgorithm, c.CompressionPreset)
+	if err != nil {
+		return compress.Decision{Algorithm: compress.AlgorithmNone}
+	}
+	return d
 }

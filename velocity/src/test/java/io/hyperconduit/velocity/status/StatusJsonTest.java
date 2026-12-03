@@ -75,4 +75,43 @@ class StatusJsonTest {
         JsonObject status = new JsonObject();
         assertSame(status, StatusJson.augment(status, null));
     }
+
+    @Test
+    void compressionIsASiblingOfTheStrictFiveFieldDeclaration() {
+        VelocityConfig running = new VelocityConfig();
+        running.enabled = true;
+        running.compressionAlgorithm = "ZSTD";
+        running.compressionPreset = "BEST";
+
+        JsonObject declaration = StatusDeclaration.fromRunning(running);
+        JsonObject compression = StatusDeclaration.compressionFromRunning(running);
+        assertEquals(Set.of("algorithm", "preset"), compression.keySet());
+        assertEquals("zstd", compression.get("algorithm").getAsString());
+        assertEquals("best", compression.get("preset").getAsString());
+
+        JsonObject status = new JsonObject();
+        status.addProperty("description", "A Minecraft Server");
+        JsonObject augmented = StatusJson.augment(status, declaration, compression);
+
+        assertEquals(Set.of("protocol", "enabled", "tcpAllowed", "disableBrutal", "tokenRequired"),
+                augmented.getAsJsonObject("hyperconduit").keySet());
+        assertEquals("zstd",
+                augmented.getAsJsonObject(StatusDeclaration.COMPRESSION_KEY)
+                        .get("algorithm").getAsString());
+        assertFalse(status.has(StatusDeclaration.COMPRESSION_KEY),
+                "the original status object was mutated");
+    }
+
+    @Test
+    void disabledCompressionIsDeclaredWithoutAPresetAndDisabledTunnelDeclaresNothing() {
+        VelocityConfig running = new VelocityConfig();
+        running.enabled = true;
+        JsonObject compression = StatusDeclaration.compressionFromRunning(running);
+        assertEquals(Set.of("algorithm"), compression.keySet());
+        assertEquals("none", compression.get("algorithm").getAsString());
+
+        VelocityConfig disabled = new VelocityConfig();
+        assertNull(StatusDeclaration.compressionFromRunning(disabled));
+        assertNull(StatusDeclaration.compressionFromRunning(null));
+    }
 }

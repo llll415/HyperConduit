@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,8 +14,10 @@ import (
 	"time"
 
 	"github.com/apernet/hysteria/core/v2/client"
+	"github.com/apernet/hysteria/core/v2/observe"
 	"github.com/apernet/hysteria/core/v2/server"
 
+	"github.com/llll415/HyperConduit/sidecar/internal/compress"
 	"github.com/llll415/HyperConduit/sidecar/internal/config"
 	"github.com/llll415/HyperConduit/sidecar/internal/identity"
 	"github.com/llll415/HyperConduit/sidecar/internal/privatefile"
@@ -24,9 +27,26 @@ import (
 // capabilityResponse is the public declaration served before authentication. It
 // reflects the running server's actual config, never a credential value.
 func capabilityResponse(c config.Config) []byte {
-	body, err := json.Marshal(probe.NewDeclaration(true, c.TCPAllowed, c.DisableBrutal, c.Token != ""))
+	decision := c.CompressionDecision()
+	body, err := json.Marshal(probe.NewDeclarationWithCompression(
+		true, c.TCPAllowed, c.DisableBrutal, c.Token != "",
+		decision.Algorithm, decision.Preset,
+	))
 	if err != nil {
 		// Never invent an open-auth policy if declaration serialization changes in the future.
+		return nil
+	}
+	return body
+}
+
+// legacyCapabilityResponse keeps the original five-field schema. It is served
+// to probes that do not opt in to the additive compression declaration, so an
+// older strict reader still sees the policy it knows.
+func legacyCapabilityResponse(c config.Config) []byte {
+	body, err := json.Marshal(probe.NewDeclaration(
+		true, c.TCPAllowed, c.DisableBrutal, c.Token != "",
+	))
+	if err != nil {
 		return nil
 	}
 	return body
@@ -117,11 +137,29 @@ func openServer(parent context.Context, raw config.Config) (*Endpoint, error) {
 	}
 	conns := newConnSet(c.MaxConnections)
 	status := newStatusStore()
+	decision := c.CompressionDecision()
+	prefaceTimeout := 2 * time.Second
+	if requestTimeout := time.Duration(c.RequestTimeoutMS) * time.Millisecond; requestTimeout < prefaceTimeout {
+		prefaceTimeout = requestTimeout
+	}
+	negotiator := compress.NewServerWithMinBytes(status.compression, decision, c.CompressionMinBytes, prefaceTimeout)
 	serverTLS := server.TLSConfig{Certificates: []tls.Certificate{cert}}
 	if c.CertFile == "" {
 		serverTLS = server.TLSConfig{GetCertificate: managedCertificate(c.IdentityFile, cert)}
 	}
-	outbound := &fixedOutbound{ctx: ctx, target: c.Target, timeout: time.Duration(c.ConnectTimeoutMS) * time.Millisecond, conns: conns, status: status, bridgeToken: c.BridgeToken, proxyOutput: c.ProxyProtocolV2Output}
+	var velocityCompressionKey []byte
+	if c.VelocityCompressionKey != "" {
+		// Config.Normalize already validated the encoding; this guard only
+		// protects callers that construct Config values directly.
+		decoded, decodeErr := hex.DecodeString(c.VelocityCompressionKey)
+		if decodeErr != nil {
+			cancel()
+			_ = pc.Close()
+			return nil, &Error{Code: CodeConfig, Op: "proxy_output", Err: errors.New("invalid velocity compression key")}
+		}
+		velocityCompressionKey = decoded
+	}
+	outbound := &fixedOutbound{ctx: ctx, target: c.Target, timeout: time.Duration(c.ConnectTimeoutMS) * time.Millisecond, conns: conns, status: status, bridgeToken: c.BridgeToken, proxyOutput: c.ProxyProtocolV2Output, velocityCompressionKey: velocityCompressionKey}
 	s, err := server.NewServer(&server.Config{
 		Conn:      pc,
 		TLSConfig: serverTLS,
@@ -132,16 +170,29 @@ func openServer(parent context.Context, raw config.Config) (*Endpoint, error) {
 			InitialConnectionReceiveWindow: 512 * 1024, MaxConnectionReceiveWindow: 8 * 1024 * 1024,
 			MaxIdleTimeout: time.Duration(c.IdleTimeoutMS) * time.Millisecond, MaxIncomingStreams: c.MaxStreams,
 		},
-		Outbound:              outbound,
-		Authenticator:         statusAuthenticator{tokenAuthenticator{expected: c.Token}, status},
-		CongestionConfig:      server.CongestionConfig{Type: c.Congestion},
-		BandwidthConfig:       server.BandwidthConfig{MaxTx: c.UpBytesPerSecond(), MaxRx: c.DownBytesPerSecond()},
-		IgnoreClientBandwidth: c.DisableBrutal,
-		RequestTimeout:        time.Duration(c.RequestTimeoutMS) * time.Millisecond,
-		MaxConnections:        c.MaxConnections,
-		CapabilityResponse:    capabilityResponse(c),
-		ConnectionObserver:    status.connection,
-		ErrorObserver:         func(err error) { status.record(classifyError("request", err)) },
+		Outbound:                 outbound,
+		Authenticator:            statusAuthenticator{tokenAuthenticator{expected: c.Token}, status},
+		CongestionConfig:         server.CongestionConfig{Type: c.Congestion},
+		BandwidthConfig:          server.BandwidthConfig{MaxTx: c.UpBytesPerSecond(), MaxRx: c.DownBytesPerSecond()},
+		IgnoreClientBandwidth:    c.DisableBrutal,
+		RequestTimeout:           time.Duration(c.RequestTimeoutMS) * time.Millisecond,
+		MaxConnections:           c.MaxConnections,
+		CapabilityResponse:       capabilityResponse(c),
+		CapabilityResponseLegacy: legacyCapabilityResponse(c),
+		CompressionAlgorithm:     decision.Algorithm,
+		CompressionPreset:        decision.Preset,
+		CompressionMinBytes:      c.CompressionMinBytes,
+		CompressionMinBytesSet:   true,
+		StreamWrapper:            negotiator.Wrap,
+		ConnectionObserver: func(conn *observe.Connection, online bool) {
+			status.connection(conn, online)
+			if online && conn != nil {
+				// Record the decision at connect time so telemetry reports the
+				// actual result even before the first stream exists.
+				status.setCompressionDecision(conn.ID(), decision.Algorithm, decision.Preset)
+			}
+		},
+		ErrorObserver: func(err error) { status.record(classifyError("request", err)) },
 	})
 	if err != nil {
 		cancel()
@@ -181,6 +232,11 @@ func openClient(parent context.Context, raw config.Config) (*Endpoint, error) {
 	ctx, cancel := context.WithCancel(parent)
 	connectCtx, connectCancel := context.WithTimeout(ctx, time.Duration(c.ConnectTimeoutMS)*time.Millisecond)
 	defer connectCancel()
+	// The registry must exist before the client is built because the stream
+	// wrapper is installed in the client config; the decision is filled in only
+	// after the authenticated handshake.
+	status := newStatusStore()
+	negotiator := compress.NewClient(status.compression)
 	tlsConfig, trustSession, err := clientTLS(connectCtx, c)
 	if err != nil {
 		cancel()
@@ -204,7 +260,7 @@ func openClient(parent context.Context, raw config.Config) (*Endpoint, error) {
 	if tlsConfig.ServerName == "" {
 		tlsConfig.ServerName = host
 	}
-	hy, _, err := client.NewClientContext(connectCtx, &client.Config{
+	hy, handshake, err := client.NewClientContext(connectCtx, &client.Config{
 		ServerAddr: udpAddr, Auth: c.Token, TLSConfig: tlsConfig,
 		QUICConfig: client.QUICConfig{
 			InitialStreamReceiveWindow: 256 * 1024, MaxStreamReceiveWindow: 4 * 1024 * 1024,
@@ -214,10 +270,26 @@ func openClient(parent context.Context, raw config.Config) (*Endpoint, error) {
 		},
 		CongestionConfig: client.CongestionConfig{Type: c.Congestion},
 		BandwidthConfig:  client.BandwidthConfig{MaxTx: c.UpBytesPerSecond(), MaxRx: c.DownBytesPerSecond()},
+		StreamWrapper:    negotiator.Wrap,
 	})
 	if err != nil {
 		cancel()
 		return nil, err
+	}
+	// The compression decision comes only from the authenticated handshake,
+	// after TLS identity verification. An unsupported or malformed decision
+	// refuses the connection instead of silently downgrading.
+	decision, err := compress.ParseDecision(handshake.CompressionAlgorithm, handshake.CompressionPreset)
+	if err == nil {
+		err = negotiator.SetDecision(decision)
+	}
+	if err == nil && compress.IsCompressed(decision.Algorithm) {
+		err = negotiator.SetMinBytes(handshake.CompressionMinBytes)
+	}
+	if err != nil {
+		cancel()
+		_ = hy.Close()
+		return nil, &Error{Code: CodeCompressionUnsupported, Op: "client", Err: err}
 	}
 	// Pin only after TLS key proof and HY2 authentication succeeded. Recheck
 	// under the store lock so concurrent first connections cannot both win.
@@ -233,9 +305,9 @@ func openClient(parent context.Context, raw config.Config) (*Endpoint, error) {
 		return nil, err
 	}
 	conns := newConnSet(c.MaxConnections)
-	status := newStatusStore()
 	// Local observations use the core-assigned ID, shared by all its streams.
 	status.connection(hy.Observation(), true)
+	status.setCompressionDecision(hy.Observation().ID(), decision.Algorithm, decision.Preset)
 	contextClient := hy
 	e := &Endpoint{addr: ln.Addr(), cancel: cancel, done: make(chan struct{}), status: status}
 	e.stop = func() { _ = ln.Close(); conns.close(); _ = hy.Close() }

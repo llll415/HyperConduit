@@ -6,6 +6,8 @@ import (
 	"sync"
 
 	"github.com/apernet/hysteria/core/v2/observe"
+
+	"github.com/llll415/HyperConduit/sidecar/internal/compress"
 )
 
 const (
@@ -26,13 +28,37 @@ type Binding struct {
 	State        string `json:"state"`
 }
 
+// CompressionSnapshot is the per-connection compression telemetry. Directions
+// are local: Tx is what this endpoint sent, Rx is what it received. Plaintext
+// is the business byte count; framed includes frame headers and the per-stream
+// negotiation preface. Algorithm and preset are the actual negotiated values.
+//
+// The codec percentiles measure only encoder/decoder work on the copy path,
+// excluding stream IO. Encoding samples include codec fallbacks; blocks skipped
+// by the size threshold, kanzi l0 and raw-frame decodes are not sampled. A
+// percentile of 0 means the bounded recent window still has too few samples.
+type CompressionSnapshot struct {
+	Algorithm        string `json:"algorithm"`
+	Preset           string `json:"preset,omitempty"`
+	Streams          int    `json:"streams"`
+	TxPlaintextBytes uint64 `json:"txPlaintextBytes"`
+	TxFramedBytes    uint64 `json:"txFramedBytes"`
+	RxPlaintextBytes uint64 `json:"rxPlaintextBytes"`
+	RxFramedBytes    uint64 `json:"rxFramedBytes"`
+	TxCodecP95Nanos  int64  `json:"txCodecP95Nanos"`
+	RxCodecP95Nanos  int64  `json:"rxCodecP95Nanos"`
+	TxCodecSamples   int    `json:"txCodecSamples"`
+	RxCodecSamples   int    `json:"rxCodecSamples"`
+}
+
 // Status is a point-in-time, immutable view of active connections and bindings
 // plus cumulative error counts. It deliberately contains no closed history and
 // no credentials or raw error messages.
 type Status struct {
-	Connections []observe.Snapshot   `json:"connections"`
-	Bindings    []Binding            `json:"bindings"`
-	Errors      map[ErrorCode]uint64 `json:"errors"`
+	Connections []observe.Snapshot             `json:"connections"`
+	Bindings    []Binding                      `json:"bindings"`
+	Errors      map[ErrorCode]uint64           `json:"errors"`
+	Compression map[uint64]CompressionSnapshot `json:"compression"`
 }
 
 // statusStore keeps only active connections and bindings. All access is
@@ -42,6 +68,7 @@ type statusStore struct {
 	connections map[uint64]*observe.Connection
 	bindings    map[uint64]Binding
 	errors      map[ErrorCode]uint64
+	compression *compress.Registry
 	nextBinding uint64
 }
 
@@ -50,6 +77,7 @@ func newStatusStore() *statusStore {
 		connections: make(map[uint64]*observe.Connection),
 		bindings:    make(map[uint64]Binding),
 		errors:      make(map[ErrorCode]uint64),
+		compression: compress.NewRegistry(),
 	}
 }
 
@@ -67,6 +95,14 @@ func (s *statusStore) connection(c *observe.Connection, online bool) {
 		return
 	}
 	delete(s.connections, id)
+	s.compression.Remove(id)
+}
+
+// setCompressionDecision records the negotiated compression decision for an
+// active connection. It is called at connect time, so telemetry can report the
+// actual result even before the first stream exists.
+func (s *statusStore) setCompressionDecision(id uint64, algorithm, preset string) {
+	s.compression.SetDecision(id, algorithm, preset)
 }
 
 // addBinding records a new local-to-remote binding in the opening state and
@@ -132,7 +168,8 @@ func (s *statusStore) record(err error) {
 func knownErrorCode(code ErrorCode) ErrorCode {
 	switch code {
 	case CodeConfig, CodeTLS, CodeIdentity, CodeStorage, CodeAuthentication, CodeTimeout,
-		CodeCanceled, CodeLimit, CodeTarget, CodeTransport:
+		CodeCanceled, CodeLimit, CodeTarget, CodeCompressionUnsupported,
+		CodeCompressionUpgradeRequired, CodeTransport:
 		return code
 	default:
 		return CodeTransport
@@ -166,7 +203,25 @@ func (s *statusStore) snapshot() Status {
 	sort.Slice(snapshots, func(i, j int) bool { return snapshots[i].ID < snapshots[j].ID })
 	sort.Slice(bindings, func(i, j int) bool { return bindings[i].ID < bindings[j].ID })
 
-	return Status{Connections: snapshots, Bindings: bindings, Errors: errs}
+	compression := s.compression.Snapshot()
+	out := make(map[uint64]CompressionSnapshot, len(compression))
+	for id, stats := range compression {
+		out[id] = CompressionSnapshot{
+			Algorithm:        stats.Algorithm,
+			Preset:           stats.Preset,
+			Streams:          stats.Streams,
+			TxPlaintextBytes: stats.TxPlaintextBytes,
+			TxFramedBytes:    stats.TxFramedBytes,
+			RxPlaintextBytes: stats.RxPlaintextBytes,
+			RxFramedBytes:    stats.RxFramedBytes,
+			TxCodecP95Nanos:  stats.TxCodecP95Nanos,
+			RxCodecP95Nanos:  stats.RxCodecP95Nanos,
+			TxCodecSamples:   stats.TxCodecSamples,
+			RxCodecSamples:   stats.RxCodecSamples,
+		}
+	}
+
+	return Status{Connections: snapshots, Bindings: bindings, Errors: errs, Compression: out}
 }
 
 func cloneBinding(b Binding) Binding {

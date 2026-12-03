@@ -31,6 +31,10 @@ public final class TunnelSettings {
         values.put("connectTimeoutMs", config.connectTimeoutMs);
         values.put("maxConnections", config.maxConnections);
         values.put("disableBrutal", config.disableBrutal);
+        // Host-only: the listening side decides the algorithm and preset for both directions.
+        values.put("compressionAlgorithm", config.compressionAlgorithm);
+        values.put("compressionPreset", config.compressionPreset);
+        values.put("compressionMinBytes", config.compressionMinBytes);
 
         Path state = stateDirectory.toAbsolutePath().normalize();
         values.put("stateDir", state.toString());

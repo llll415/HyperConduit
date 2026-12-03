@@ -23,7 +23,8 @@ public final class SidecarProcess implements AutoCloseable {
     private static final System.Logger LOGGER =
             System.getLogger(SidecarProcess.class.getName());
     private static final Set<String> ERROR_CODES = Set.of("config", "tls", "identity_changed", "storage",
-            "authentication", "timeout", "canceled", "limit", "target", "transport");
+            "authentication", "timeout", "canceled", "limit", "target", "transport",
+            "compression_unsupported", "compression_upgrade_required");
     private static final byte[] OBSERVE_COMMAND =
             "{\"version\":1,\"command\":\"observe\"}\n".getBytes(StandardCharsets.UTF_8);
     private static final Pattern STATS_EVENT = Pattern.compile("\"event\"\\s*:\\s*\"stats\"");

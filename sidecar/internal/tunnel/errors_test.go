@@ -54,6 +54,7 @@ func TestClassifyErrorCodes(t *testing.T) {
 		{"x509 certificate invalid", x509.CertificateInvalidError{}, CodeTLS},
 		{"tls verification pointer", &tls.CertificateVerificationError{}, CodeTLS},
 		{"core auth", coreerrors.AuthError{StatusCode: 401}, CodeAuthentication},
+		{"compression required", coreerrors.CompressionRequiredError{}, CodeCompressionUpgradeRequired},
 		{"changed identity", &trust.ChangedError{}, CodeIdentity},
 		{"trust storage", &trust.StorageError{Err: errors.New("private")}, CodeStorage},
 		{"core config", coreerrors.ConfigError{Field: "token", Reason: "missing"}, CodeConfig},

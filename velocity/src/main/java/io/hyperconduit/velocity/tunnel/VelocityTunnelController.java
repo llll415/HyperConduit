@@ -1,5 +1,6 @@
 package io.hyperconduit.velocity.tunnel;
 
+import io.hyperconduit.sidecar.CompressionDetails;
 import io.hyperconduit.sidecar.ProcessStatus;
 import io.hyperconduit.sidecar.SidecarErrorText;
 import io.hyperconduit.sidecar.SidecarException;
@@ -452,6 +453,14 @@ public final class VelocityTunnelController implements AutoCloseable {
     }
 
     private void logRunningPolicy(VelocityConfig config) {
+        CompressionDetails compression =
+                CompressionDetails.of(config.compressionAlgorithm, config.compressionPreset);
+        if (compression != null && compression.enabled()) {
+            LOGGER.log(System.Logger.Level.INFO,
+                    PREFIX + "隧道压缩已启用：" + config.compressionAlgorithm + "/"
+                            + config.compressionPreset + "，最小块 "
+                            + config.compressionMinBytes + " 字节。");
+        }
         if (config.proxyProtocolV2Output) {
             LOGGER.log(System.Logger.Level.INFO,
                     PREFIX + "已开启向 Velocity 监听器发送 Proxy Protocol v2 头部；"
@@ -480,7 +489,7 @@ public final class VelocityTunnelController implements AutoCloseable {
             throws IOException {
         Path root = dataDirectory.resolve("hyperconduit").toAbsolutePath().normalize();
         Files.createDirectories(dataDirectory);
-        Map<String, Object> values = TunnelSettings.serverConfig(config, endpoint, root);
+        Map<String, Object> values = SidecarTunnelProcess.serverConfig(config, endpoint, root);
         SidecarProcess child = SidecarProcess.startConfigured(
                 root.resolve("bin"),
                 root.resolve("launch"),
@@ -549,6 +558,15 @@ public final class VelocityTunnelController implements AutoCloseable {
             case "config_too_large" -> "配置文件过大。";
             case "config_up_mbps", "config_down_mbps" -> "带宽配置超出允许范围。";
             case "config_congestion" -> "拥塞控制配置无效，只能为 bbr 或 reno。";
+            case "config_compression_algorithm" ->
+                    "隧道压缩算法配置无效，只能为 none、zstd、lz4、s2、lzma2、brotli 或 kanzi。";
+            case "config_compression_preset" ->
+                    "隧道压缩预设配置无效：Zstd 支持 fast/balanced/better/best，"
+                            + "LZ4 支持 fast/hc1–hc9，S2 支持 fast/better/best，"
+                            + "LZMA2 支持 fast/better，Brotli 支持 q0–q11，"
+                            + "Kanzi 支持 l0–l9（默认 l3）。";
+            case "config_compression_min_bytes" ->
+                    "最小压缩块大小配置无效，请输入 0 至 65536 之间的整数。";
             case "config_server_token" -> "服务器口令配置无效，请检查字符与长度。";
             case "config_connect_timeout" -> "连接超时配置超出允许范围。";
             case "config_max_connections" -> "最大连接数配置超出允许范围。";

@@ -3,9 +3,11 @@ package io.hyperconduit.velocity.command;
 import com.velocitypowered.api.command.CommandSource;
 import com.velocitypowered.api.command.SimpleCommand;
 import com.velocitypowered.api.proxy.ConsoleCommandSource;
+import io.hyperconduit.sidecar.CompressionDetails;
 import io.hyperconduit.sidecar.ProcessStatus;
 import io.hyperconduit.velocity.config.VelocityConfig;
 import io.hyperconduit.velocity.config.VelocityConfigStore;
+import io.hyperconduit.velocity.status.CompressionText;
 import io.hyperconduit.velocity.status.StatusService;
 import io.hyperconduit.velocity.tunnel.EndpointResolver;
 import io.hyperconduit.velocity.tunnel.TunnelProcess;
@@ -74,7 +76,13 @@ public final class HyperConduitCommand implements SimpleCommand {
 
     @Override
     public List<String> suggest(Invocation invocation) {
-        return CommandRouting.suggest(invocation.arguments());
+        VelocityConfig config = null;
+        try {
+            config = store.load();
+        } catch (RuntimeException unavailable) {
+            // Completion must never fail because the file is mid-edit or unreadable.
+        }
+        return CommandRouting.suggest(invocation.arguments(), config);
     }
 
     private void sendStatus(CommandSource source) {
@@ -127,6 +135,16 @@ public final class HyperConduitCommand implements SimpleCommand {
 
         VelocityConfig running = controller.runningConfig();
         if (running != null) {
+            source.sendPlainMessage(CompressionText.describe(
+                    running.compressionAlgorithm, running.compressionPreset));
+            CompressionDetails runningCompression = CompressionDetails.of(
+                    running.compressionAlgorithm, running.compressionPreset);
+            if (runningCompression != null && runningCompression.enabled()) {
+                source.sendPlainMessage("最小压缩块大小："
+                        + (running.compressionMinBytes == 0
+                                ? "不限"
+                                : running.compressionMinBytes + " 字节"));
+            }
             source.sendPlainMessage("Proxy Protocol v2 输入（FRP）："
                     + (running.proxyProtocolV2 ? "开启" : "关闭"));
             source.sendPlainMessage("Proxy Protocol v2 输出（Velocity）："

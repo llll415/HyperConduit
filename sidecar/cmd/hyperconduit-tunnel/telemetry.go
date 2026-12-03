@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apernet/hysteria/core/v2/observe"
+
 	"github.com/llll415/HyperConduit/sidecar/internal/tunnel"
 )
 
@@ -20,6 +22,14 @@ const (
 	telemetryMaxConnections = 128
 	telemetryMaxBindings    = 256
 	telemetryMaxLineBytes   = 65536
+
+	// rttWindowSamples bounds the number of distinct LatestRTT observations
+	// kept per connection. It is not a time window: quic-go exposes only the
+	// latest estimate, not a sample counter or timestamp.
+	rttWindowSamples = 60
+	// rttMinSamples is the minimum number of observed RTT changes before a P95
+	// is reported. Below it the value is 0 and the Java side shows "sampling".
+	rttMinSamples = 8
 )
 
 // telemetryConnection is the fixed, bounded stats schema. It intentionally has
@@ -31,6 +41,17 @@ type telemetryConnection struct {
 	SmoothedRTTNanos       int64  `json:"smoothedRttNanos"`
 	BytesSent              uint64 `json:"bytesSent"`
 	BytesReceived          uint64 `json:"bytesReceived"`
+	// Compression is the actual negotiated per-connection result and the
+	// business/framed byte counters. It is absent only before a connection has
+	// a recorded decision.
+	Compression *tunnel.CompressionSnapshot `json:"compression,omitempty"`
+	// RttP95Nanos is a P95 of observed LatestRTT changes in the past minute.
+	// A sample is appended only when the reported estimate changes, because
+	// quic-go does not expose a sample counter or timestamp. An idle
+	// connection therefore does not manufacture a full window; 0 means fewer
+	// than rttMinSamples observed changes are available.
+	RttP95Nanos int64 `json:"rttP95Nanos"`
+	RttSamples  int   `json:"rttSamples"`
 }
 
 // telemetryBinding exposes only the exact local TCP endpoint used to reach the
@@ -78,6 +99,7 @@ func streamTelemetry(ctx context.Context, endpoint *tunnel.Endpoint, endpointDon
 	// time.Now carries a monotonic reading, so time.Since cannot jump with
 	// wall-clock adjustments. Sampling starts at the observe opt-in.
 	start := time.Now()
+	sampler := newRttSampler()
 	var sequence int64
 	for {
 		select {
@@ -94,7 +116,9 @@ func streamTelemetry(ctx context.Context, endpoint *tunnel.Endpoint, endpointDon
 			// only possible on a clock without monotonic support.
 			elapsed = 1
 		}
-		line, err := encodeTelemetry(buildTelemetry(sequence, elapsed, endpoint.Status()))
+		status := endpoint.Status()
+		sampler.observe(status.Connections)
+		line, err := encodeTelemetry(buildTelemetry(sequence, elapsed, status, status.Compression, sampler))
 		if err != nil {
 			return err
 		}
@@ -116,7 +140,7 @@ func streamTelemetry(ctx context.Context, endpoint *tunnel.Endpoint, endpointDon
 // duplicate (connectionId, streamId) pairs are also dropped: the Java parser
 // treats those as an invalid frame, and a broken stats line must never replace
 // a usable one.
-func buildTelemetry(sequence, elapsedNanos int64, status tunnel.Status) telemetryStats {
+func buildTelemetry(sequence, elapsedNanos int64, status tunnel.Status, compression map[uint64]tunnel.CompressionSnapshot, sampler *rttSampler) telemetryStats {
 	connections := make([]telemetryConnection, 0, len(status.Connections))
 	for _, snapshot := range status.Connections {
 		if snapshot.State != "established" || snapshot.ID == 0 || snapshot.ID > math.MaxInt64 {
@@ -130,14 +154,22 @@ func buildTelemetry(sequence, elapsedNanos int64, status tunnel.Status) telemetr
 			// the entry rather than emit a value outside the fixed schema.
 			continue
 		}
-		connections = append(connections, telemetryConnection{
+		entry := telemetryConnection{
 			ID:                     snapshot.ID,
 			Congestion:             congestion,
 			TxTargetBytesPerSecond: boundedUint64(snapshot.Congestion.TxBytesPerSecond),
 			SmoothedRTTNanos:       maxInt64(snapshot.SmoothedRTTNanos, 0),
 			BytesSent:              boundedUint64(snapshot.BytesSent),
 			BytesReceived:          boundedUint64(snapshot.BytesReceived),
-		})
+		}
+		if stats, ok := compression[snapshot.ID]; ok {
+			copied := stats
+			entry.Compression = &copied
+		}
+		if sampler != nil {
+			entry.RttP95Nanos, entry.RttSamples = sampler.stats(snapshot.ID)
+		}
+		connections = append(connections, entry)
 	}
 	sort.Slice(connections, func(i, j int) bool { return connections[i].ID < connections[j].ID })
 
@@ -225,6 +257,14 @@ func canonicalTelemetryEndpoint(text string) (string, bool) {
 // encodeTelemetry enforces the 64 KiB line bound locally. The parent never has
 // to kill the game tunnel because an unexpectedly large stats frame appeared.
 func encodeTelemetry(event telemetryStats) ([]byte, error) {
+	// The wire schema always carries arrays, never null: an older Java reader
+	// rejects a null binding list, and an empty list means "nothing to show".
+	if event.Connections == nil {
+		event.Connections = []telemetryConnection{}
+	}
+	if event.Bindings == nil {
+		event.Bindings = []telemetryBinding{}
+	}
 	for {
 		var buffer bytes.Buffer
 		encoder := json.NewEncoder(&buffer)
@@ -266,4 +306,116 @@ func boundedUint64(value uint64) uint64 {
 		return maxSigned
 	}
 	return value
+}
+
+// rttSampler keeps a bounded ring of distinct LatestRTT observations per
+// connection. quic-go exposes only min/latest/smoothed RTT estimates, not a
+// per-packet sample counter or timestamp, so the sampler appends a value only
+// when it differs from the previous observation. Repeating the same value
+// every tick would fabricate a full window for an idle connection. This is a
+// window of observed changes, not a per-second measurement.
+// It is only touched by the telemetry goroutine.
+type rttSampler struct {
+	rings map[uint64]*rttRing
+	last  map[uint64]int64
+}
+
+type rttRing struct {
+	values [rttWindowSamples]rttObservation
+	next   int
+	count  int
+}
+
+type rttObservation struct {
+	value int64
+	at    time.Time
+}
+
+func newRttSampler() *rttSampler {
+	return &rttSampler{
+		rings: make(map[uint64]*rttRing),
+		last:  make(map[uint64]int64),
+	}
+}
+
+// observe appends a sample only when the connection's LatestRTT changed and
+// forgets closed connections. An unchanged value is not a new measurement.
+func (s *rttSampler) observe(snapshots []observe.Snapshot) {
+	s.observeAt(snapshots, time.Now())
+}
+
+func (s *rttSampler) observeAt(snapshots []observe.Snapshot, now time.Time) {
+	if s == nil {
+		return
+	}
+	active := make(map[uint64]struct{}, len(snapshots))
+	for _, snapshot := range snapshots {
+		if snapshot.State != "established" || snapshot.ID == 0 {
+			continue
+		}
+		active[snapshot.ID] = struct{}{}
+		if snapshot.LatestRTTNanos <= 0 {
+			continue
+		}
+		if previous, ok := s.last[snapshot.ID]; ok && previous == snapshot.LatestRTTNanos {
+			continue
+		}
+		s.last[snapshot.ID] = snapshot.LatestRTTNanos
+		ring := s.rings[snapshot.ID]
+		if ring == nil {
+			if len(s.rings) >= telemetryMaxConnections {
+				continue
+			}
+			ring = &rttRing{}
+			s.rings[snapshot.ID] = ring
+		}
+		ring.add(rttObservation{value: snapshot.LatestRTTNanos, at: now})
+	}
+	for id := range s.rings {
+		if _, ok := active[id]; !ok {
+			delete(s.rings, id)
+		}
+	}
+	for id := range s.last {
+		if _, ok := active[id]; !ok {
+			delete(s.last, id)
+		}
+	}
+}
+
+func (r *rttRing) add(value rttObservation) {
+	r.values[r.next] = value
+	r.next = (r.next + 1) % rttWindowSamples
+	if r.count < rttWindowSamples {
+		r.count++
+	}
+}
+
+// stats returns the P95 and sample count. The P95 is suppressed to 0 until
+// rttMinSamples samples exist, so the Java side can show "sampling".
+func (s *rttSampler) stats(id uint64) (int64, int) {
+	return s.statsAt(id, time.Now())
+}
+
+func (s *rttSampler) statsAt(id uint64, now time.Time) (int64, int) {
+	if s == nil {
+		return 0, 0
+	}
+	ring := s.rings[id]
+	if ring == nil || ring.count == 0 {
+		return 0, 0
+	}
+	values := make([]int64, 0, ring.count)
+	cutoff := now.Add(-time.Minute)
+	for _, sample := range ring.values[:ring.count] {
+		if sample.at.After(cutoff) {
+			values = append(values, sample.value)
+		}
+	}
+	if len(values) < rttMinSamples {
+		return 0, len(values)
+	}
+	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+	index := (95*len(values)+99)/100 - 1
+	return values[index], len(values)
 }

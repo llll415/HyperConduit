@@ -12,6 +12,8 @@ import (
 	"strconv"
 
 	"github.com/apernet/hysteria/core/v2/observe"
+
+	"github.com/llll415/HyperConduit/sidecar/internal/compress"
 )
 
 const (
@@ -42,6 +44,12 @@ type bridgeMetadata struct {
 	Peer         string `json:"peer"`
 	ConnectionID uint64 `json:"connectionId"`
 	StreamID     int64  `json:"streamId"`
+
+	// The compression pair is only present when this stream actually negotiated
+	// a compressed algorithm. A none stream keeps the original four-field
+	// preface byte for byte, so an older Java gate still accepts it.
+	CompressionAlgorithm string `json:"compressionAlgorithm,omitempty"`
+	CompressionPreset    string `json:"compressionPreset,omitempty"`
 }
 
 // writeBridgePreface writes the optional preface to the private Minecraft TCP
@@ -78,11 +86,14 @@ func writeBridgePreface(ctx context.Context, conn net.Conn, token string, info o
 	if err := validateBridgeStreamContext(info); err != nil {
 		return err
 	}
+	compressionAlgorithm, compressionPreset := bridgeCompression(info)
 	payload, err := json.Marshal(bridgeMetadata{
-		Token:        token,
-		Peer:         info.RemoteAddr,
-		ConnectionID: info.ConnectionID,
-		StreamID:     info.StreamID,
+		Token:                token,
+		Peer:                 info.RemoteAddr,
+		ConnectionID:         info.ConnectionID,
+		StreamID:             info.StreamID,
+		CompressionAlgorithm: compressionAlgorithm,
+		CompressionPreset:    compressionPreset,
 	})
 	if err != nil {
 		return fmt.Errorf("bridge preface: encode metadata: %w", err)
@@ -110,6 +121,18 @@ func writeBridgePreface(ctx context.Context, conn net.Conn, token string, info o
 		return fmt.Errorf("bridge preface: write: %w", err)
 	}
 	return nil
+}
+
+// bridgeCompression returns the canonical compressed pair only when the stream
+// actually negotiated it. Anything else (none, a legacy peer, or an unexpected
+// value) is omitted so the Java side never bypasses vanilla compression without
+// a proven compressed stream.
+func bridgeCompression(info observe.StreamContext) (string, string) {
+	decision, err := compress.ParseDecision(info.CompressionAlgorithm, info.CompressionPreset)
+	if err != nil || !compress.IsCompressed(decision.Algorithm) {
+		return "", ""
+	}
+	return decision.Algorithm, decision.Preset
 }
 
 // validateBridgeToken requires exactly 32 bytes encoded as 64 hex characters.

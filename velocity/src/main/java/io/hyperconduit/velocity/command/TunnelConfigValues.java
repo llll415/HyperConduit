@@ -1,5 +1,6 @@
 package io.hyperconduit.velocity.command;
 
+import io.hyperconduit.sidecar.CompressionDetails;
 import io.hyperconduit.velocity.config.ProxyProtocolSources;
 import io.hyperconduit.velocity.config.VelocityConfig;
 
@@ -45,6 +46,9 @@ public final class TunnelConfigValues {
             case DOWN_MBPS -> Integer.toString(config.downMbps);
             case CONGESTION -> String.valueOf(config.congestion);
             case DISABLE_BRUTAL -> boolText(config.disableBrutal);
+            case COMPRESSION_ALGORITHM -> String.valueOf(config.compressionAlgorithm);
+            case COMPRESSION_PRESET -> String.valueOf(config.compressionPreset);
+            case COMPRESSION_MIN_BYTES -> Integer.toString(config.compressionMinBytes);
             case SERVER_TOKEN ->
                     config.serverToken == null || config.serverToken.isEmpty() ? "未设置" : "已设置";
             case CONNECT_TIMEOUT_MS -> Integer.toString(config.connectTimeoutMs);
@@ -87,6 +91,43 @@ public final class TunnelConfigValues {
             case DISABLE_BRUTAL -> {
                 config.disableBrutal = parseBoolean(key, value);
                 yield new Change(saved(key, boolText(config.disableBrutal)), null);
+            }
+            case COMPRESSION_ALGORITHM -> {
+                String algorithm = value.toLowerCase(Locale.ROOT);
+                if (!CompressionDetails.isAlgorithm(algorithm)) {
+                    throw new TunnelCommandException(
+                            key.commandPath() + " 只能是 none、zstd、lz4、s2、lzma2、brotli 或 kanzi。");
+                }
+                String previousPreset = config.compressionPreset;
+                config.compressionAlgorithm = algorithm;
+                // Switching algorithms must never leave an unavailable preset behind, or the
+                // surrounding save would reject an otherwise valid choice.
+                String preset = CompressionDetails.NONE.equals(algorithm)
+                        ? previousPreset
+                        : CompressionDetails.presetFor(algorithm, previousPreset);
+                config.compressionPreset = preset;
+                String warning = Objects.equals(preset, previousPreset) ? null
+                        : "该算法不支持预设 " + previousPreset + "，已自动切换为 " + preset + "。";
+                yield new Change(saved(key, algorithm), warning);
+            }
+            case COMPRESSION_PRESET -> {
+                String preset = value.toLowerCase(Locale.ROOT);
+                if (!CompressionDetails.isPreset(preset)) {
+                    throw new TunnelCommandException(
+                            key.commandPath() + " 只能是 " + presetHint(null) + "。");
+                }
+                if (!CompressionDetails.NONE.equals(config.compressionAlgorithm)
+                        && !CompressionDetails.isPresetFor(config.compressionAlgorithm, preset)) {
+                    throw new TunnelCommandException(
+                            key.commandPath() + " 在 " + config.compressionAlgorithm
+                                    + " 下只能是 " + presetHint(config.compressionAlgorithm) + "。");
+                }
+                config.compressionPreset = preset;
+                yield new Change(saved(key, preset), null);
+            }
+            case COMPRESSION_MIN_BYTES -> {
+                config.compressionMinBytes = parseCompressionMinBytes(key, value);
+                yield new Change(saved(key, config.compressionMinBytes), null);
             }
             case SERVER_TOKEN -> applyServerToken(config, raw == null ? "" : raw);
             case CONNECT_TIMEOUT_MS -> {
@@ -162,6 +203,16 @@ public final class TunnelConfigValues {
             case "config_conflict" -> "服务器配置文件已被外部修改，本次保存已取消。";
             case "config_up_mbps", "config_down_mbps" -> "带宽必须在 0–1000000 Mbps 之间。";
             case "config_congestion" -> "拥塞控制只能是 bbr 或 reno。";
+            case "config_compression_algorithm" ->
+                    "隧道压缩算法只能是 none、zstd、lz4、s2、lzma2、brotli 或 kanzi。";
+            case "config_compression_preset" ->
+                    "隧道压缩预设无效：Zstd 支持 fast/balanced/better/best，"
+                            + "LZ4 支持 fast/hc1–hc9，S2 支持 fast/better/best，"
+                            + "LZMA2 支持 fast/better，Brotli 支持 q0–q11，"
+                            + "Kanzi 支持 l0–l9（默认 l3）。";
+            case "config_compression_min_bytes" ->
+                    "最小压缩块大小无效，请输入 0 至 "
+                            + VelocityConfig.MAX_COMPRESSION_MIN_BYTES + " 之间的整数。";
             case "config_server_token" -> "口令只能包含可打印 ASCII 字符（≤1024，首尾不能为空白）。";
             case "config_connect_timeout" -> "连接超时必须在 100–120000 毫秒之间。";
             case "config_max_connections" -> "最大连接数必须在 1–4096 之间。";
@@ -242,6 +293,35 @@ public final class TunnelConfigValues {
                 throw new TunnelCommandException(TOKEN_HINT);
             }
         }
+    }
+
+    /** Compression block size uses the dedicated approved wording instead of the generic range text. */
+    private static int parseCompressionMinBytes(TunnelConfigKey key, String raw) {
+        int value;
+        try {
+            value = Integer.parseInt(raw);
+        } catch (NumberFormatException failure) {
+            throw invalidCompressionMinBytes();
+        }
+        if (value < key.minValue() || value > key.maxValue()) {
+            throw invalidCompressionMinBytes();
+        }
+        return value;
+    }
+
+    private static TunnelCommandException invalidCompressionMinBytes() {
+        return new TunnelCommandException("最小压缩块大小无效，请输入 0 至 "
+                + VelocityConfig.MAX_COMPRESSION_MIN_BYTES + " 之间的整数。");
+    }
+
+    private static String presetHint(String algorithm) {
+        if (CompressionDetails.ZSTD.equals(algorithm)) return "fast、balanced、better 或 best";
+        if (CompressionDetails.LZ4.equals(algorithm)) return "fast 或 hc1–hc9";
+        if (CompressionDetails.S2.equals(algorithm)) return "fast、better 或 best";
+        if (CompressionDetails.LZMA2.equals(algorithm)) return "fast 或 better";
+        if (CompressionDetails.BROTLI.equals(algorithm)) return "q0–q11";
+        if (CompressionDetails.KANZI.equals(algorithm)) return "l0–l9";
+        return "fast、balanced、better、best、hc1–hc9、q0–q11 或 l0–l9";
     }
 
     private static int parseInteger(TunnelConfigKey key, String raw) {

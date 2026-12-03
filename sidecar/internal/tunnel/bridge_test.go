@@ -84,6 +84,71 @@ func TestWriteBridgePrefaceRoundTrip(t *testing.T) {
 	}
 }
 
+func TestWriteBridgePrefaceCarriesOnlyNegotiatedCompression(t *testing.T) {
+	cases := []struct {
+		name              string
+		algorithm, preset string
+		wantCompression   bool
+		wantAlgorithm     string
+		wantPreset        string
+	}{
+		{"none", "none", "", false, "", ""},
+		{"legacy_undeclared", "", "", false, "", ""},
+		{"zstd_fast", "zstd", "fast", true, "zstd", "fast"},
+		{"zstd_balanced", "zstd", "balanced", true, "zstd", "balanced"},
+		{"zstd_better", "zstd", "better", true, "zstd", "better"},
+		{"zstd_best", "zstd", "best", true, "zstd", "best"},
+		{"lz4_fast", "lz4", "fast", true, "lz4", "fast"},
+		{"lz4_hc9", "lz4", "hc9", true, "lz4", "hc9"},
+		{"s2_best", "s2", "best", true, "s2", "best"},
+		{"lzma2_fast", "lzma2", "fast", true, "lzma2", "fast"},
+		{"lzma2_better", "lzma2", "better", true, "lzma2", "better"},
+		{"brotli_q5", "brotli", "q5", true, "brotli", "q5"},
+		{"brotli_q11", "brotli", "q11", true, "brotli", "q11"},
+		{"kanzi_l0", "kanzi", "l0", true, "kanzi", "l0"},
+		{"kanzi_l3", "kanzi", "l3", true, "kanzi", "l3"},
+		{"kanzi_l9", "kanzi", "l9", true, "kanzi", "l9"},
+		{"unknown_algorithm", "openzl", "", false, "", ""},
+		{"unknown_preset", "zstd", "turbo", false, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newBridgeRecordingConn()
+			info := bridgeValidInfo()
+			info.CompressionAlgorithm = tc.algorithm
+			info.CompressionPreset = tc.preset
+			if err := writeBridgePreface(context.Background(), conn, bridgeTestToken(), info); err != nil {
+				t.Fatalf("writeBridgePreface: %v", err)
+			}
+			frame := conn.written()
+			body := frame[len(bridgeMagic)+4:]
+			var raw map[string]any
+			if err := json.Unmarshal(body, &raw); err != nil {
+				t.Fatalf("decode metadata: %v", err)
+			}
+			if tc.wantCompression {
+				if raw["compressionAlgorithm"] != tc.wantAlgorithm || raw["compressionPreset"] != tc.wantPreset {
+					t.Fatalf("compression metadata = %v/%v, want %s/%s",
+						raw["compressionAlgorithm"], raw["compressionPreset"], tc.wantAlgorithm, tc.wantPreset)
+				}
+				if len(raw) != 6 {
+					t.Fatalf("metadata fields = %d, want 6: %v", len(raw), raw)
+				}
+				return
+			}
+			if _, ok := raw["compressionAlgorithm"]; ok {
+				t.Fatalf("unexpected compressionAlgorithm: %v", raw)
+			}
+			if _, ok := raw["compressionPreset"]; ok {
+				t.Fatalf("unexpected compressionPreset: %v", raw)
+			}
+			if len(raw) != 4 {
+				t.Fatalf("metadata fields = %d, want the legacy 4: %v", len(raw), raw)
+			}
+		})
+	}
+}
+
 func TestWriteBridgePrefaceEmptyTokenWritesNothing(t *testing.T) {
 	infos := []observe.StreamContext{
 		bridgeValidInfo(),

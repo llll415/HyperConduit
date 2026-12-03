@@ -1,5 +1,8 @@
 package io.hyperconduit.velocity.command;
 
+import io.hyperconduit.sidecar.CompressionDetails;
+import io.hyperconduit.velocity.config.VelocityConfig;
+
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -15,6 +18,11 @@ public enum TunnelConfigKey {
     DOWN_MBPS("downMbps", "接收带宽上限 (Mbps)", ValueKind.INTEGER, 0, 1_000_000),
     CONGESTION("congestion", "拥塞控制 (bbr/reno)", ValueKind.CONGESTION, 0, 0),
     DISABLE_BRUTAL("disableBrutal", "禁用 Brutal", ValueKind.BOOLEAN, 0, 0),
+    COMPRESSION_ALGORITHM("compressionAlgorithm",
+            "隧道压缩算法 (none/zstd/lz4/s2/lzma2/brotli/kanzi)", ValueKind.ALGORITHM, 0, 0),
+    COMPRESSION_PRESET("compressionPreset", "隧道压缩预设 (按算法)", ValueKind.PRESET, 0, 0),
+    COMPRESSION_MIN_BYTES("compressionMinBytes", "最小压缩块大小 (字节)", ValueKind.INTEGER, 0,
+            VelocityConfig.MAX_COMPRESSION_MIN_BYTES),
     SERVER_TOKEN("serverToken", "服务器口令", ValueKind.TOKEN, 0, 0),
     CONNECT_TIMEOUT_MS("connectTimeoutMs", "连接超时 (毫秒)", ValueKind.INTEGER, 100, 120_000),
     MAX_CONNECTIONS("maxConnections", "最大连接数", ValueKind.INTEGER, 1, 4096),
@@ -63,9 +71,22 @@ public enum TunnelConfigKey {
         return kind == ValueKind.TOKEN;
     }
 
+    /** Static completion list used when the current configuration is unavailable. */
     public List<String> valueSuggestions() {
+        return valueSuggestions(null);
+    }
+
+    /**
+     * Completion values for this key. The preset list follows the currently selected algorithm so
+     * the command only offers levels that algorithm actually supports.
+     */
+    public List<String> valueSuggestions(VelocityConfig config) {
         return switch (kind) {
             case CONGESTION -> List.of("bbr", "reno");
+            case ALGORITHM -> CompressionDetails.algorithms();
+            case PRESET -> config == null
+                    ? CompressionDetails.presetSuggestions(null)
+                    : CompressionDetails.presetSuggestions(config.compressionAlgorithm);
             case BOOLEAN -> List.of("true", "false");
             case TOKEN, SOURCES -> List.of("clear");
             case INTEGER -> List.of();
@@ -103,6 +124,8 @@ public enum TunnelConfigKey {
     private enum ValueKind {
         INTEGER,
         CONGESTION,
+        ALGORITHM,
+        PRESET,
         BOOLEAN,
         TOKEN,
         SOURCES

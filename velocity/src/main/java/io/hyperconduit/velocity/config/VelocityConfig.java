@@ -6,6 +6,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
+import io.hyperconduit.sidecar.CompressionDetails;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -60,6 +61,13 @@ public final class VelocityConfig {
 
     private static final int MAX_MBPS = 1_000_000;
     private static final int MAX_TOKEN_LENGTH = 1024;
+    /**
+     * Upper bound for {@link #compressionMinBytes}. It equals the sidecar's
+     * {@code compress.MaxBlock} (64 KiB), the largest payload of one compressed frame.
+     */
+    public static final int MAX_COMPRESSION_MIN_BYTES = 64 * 1024;
+    /** Default block threshold, matching the sidecar's previous fixed 64-byte minimum. */
+    public static final int DEFAULT_COMPRESSION_MIN_BYTES = 64;
     private static final int MIN_CONNECT_TIMEOUT_MS = 100;
     private static final int MAX_CONNECT_TIMEOUT_MS = 120_000;
     private static final int MIN_MAX_CONNECTIONS = 1;
@@ -77,6 +85,28 @@ public final class VelocityConfig {
     public String congestion = "bbr";
     /** When true, both directions use local BBR/Reno instead of Brutal. */
     public boolean disableBrutal = false;
+    /**
+     * Host-only tunnel compression algorithm: {@code none} (default), {@code zstd}, {@code lz4},
+     * {@code s2}, {@code lzma2}, {@code brotli} or {@code kanzi}. Both directions follow the
+     * listening host's settings after a tunnel restart.
+     */
+    public String compressionAlgorithm = CompressionDetails.NONE;
+    /**
+     * Host-only compression preset. Zstd accepts {@code fast} (default), {@code balanced},
+     * {@code better} or {@code best}; lz4 accepts {@code fast} or {@code hc1}–{@code hc9}; s2
+     * accepts {@code fast}, {@code better} or {@code best}; lzma2 accepts {@code fast} or
+     * {@code better}; brotli accepts quality {@code q0}–{@code q11} (default {@code q5});
+     * kanzi accepts levels {@code l0}–{@code l9} (default {@code l3}).
+     * Ignored while {@link #compressionAlgorithm} is {@code none}.
+     */
+    public String compressionPreset = CompressionDetails.FAST;
+    /**
+     * Host-only compressed-block threshold in bytes. A tunnel block smaller than this value is
+     * sent raw instead of being compressed; {@code 0} disables the size check. The default keeps
+     * the previous fixed 64-byte threshold; the upper bound equals the sidecar's maximum block
+     * size.
+     */
+    public int compressionMinBytes = DEFAULT_COMPRESSION_MIN_BYTES;
     /**
      * Retained for compatibility with the NeoForge configuration. It has no effect on Velocity:
      * the plugin never closes Velocity's public TCP listener, so {@code tcpAllowed} is always true.
@@ -116,6 +146,9 @@ public final class VelocityConfig {
         copy.downMbps = downMbps;
         copy.congestion = congestion;
         copy.disableBrutal = disableBrutal;
+        copy.compressionAlgorithm = compressionAlgorithm;
+        copy.compressionPreset = compressionPreset;
+        copy.compressionMinBytes = compressionMinBytes;
         copy.disableVanillaTcp = disableVanillaTcp;
         copy.serverToken = serverToken;
         copy.connectTimeoutMs = connectTimeoutMs;
@@ -212,11 +245,33 @@ public final class VelocityConfig {
             throw new IllegalStateException("config_congestion");
         }
 
+        validateCompression();
+
         validateToken(serverToken);
         checkRange(connectTimeoutMs, MIN_CONNECT_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS,
                 "config_connect_timeout");
         checkRange(maxConnections, MIN_MAX_CONNECTIONS, MAX_MAX_CONNECTIONS, "config_max_connections");
         validateProxyProtocol();
+    }
+
+    private void validateCompression() {
+        if (compressionAlgorithm == null) {
+            throw new IllegalStateException("config_compression_algorithm");
+        }
+        String algorithm = compressionAlgorithm.toLowerCase(Locale.ROOT);
+        if (!CompressionDetails.isAlgorithm(algorithm)) {
+            throw new IllegalStateException("config_compression_algorithm");
+        }
+        if (compressionPreset == null) {
+            throw new IllegalStateException("config_compression_preset");
+        }
+        String preset = compressionPreset.toLowerCase(Locale.ROOT);
+        if (!CompressionDetails.isPreset(preset)
+                || (!CompressionDetails.NONE.equals(algorithm)
+                        && !CompressionDetails.isPresetFor(algorithm, preset))) {
+            throw new IllegalStateException("config_compression_preset");
+        }
+        checkRange(compressionMinBytes, 0, MAX_COMPRESSION_MIN_BYTES, "config_compression_min_bytes");
     }
 
     private void validateProxyProtocol() {
@@ -264,6 +319,12 @@ public final class VelocityConfig {
         if (congestion != null) {
             congestion = congestion.toLowerCase(Locale.ROOT);
         }
+        if (compressionAlgorithm != null) {
+            compressionAlgorithm = compressionAlgorithm.toLowerCase(Locale.ROOT);
+        }
+        if (compressionPreset != null) {
+            compressionPreset = compressionPreset.toLowerCase(Locale.ROOT);
+        }
         if (proxyProtocolTrustedSources != null) {
             proxyProtocolTrustedSources = new ArrayList<>(proxyProtocolTrustedSources);
         }
@@ -290,6 +351,9 @@ public final class VelocityConfig {
                     case "downMbps" -> config.downMbps = readInt(reader);
                     case "congestion" -> config.congestion = readString(reader);
                     case "disableBrutal" -> config.disableBrutal = readBoolean(reader);
+                    case "compressionAlgorithm" -> config.compressionAlgorithm = readString(reader);
+                    case "compressionPreset" -> config.compressionPreset = readString(reader);
+                    case "compressionMinBytes" -> config.compressionMinBytes = readInt(reader);
                     case "disableVanillaTcp" -> config.disableVanillaTcp = readBoolean(reader);
                     case "serverToken" -> config.serverToken = readString(reader);
                     case "connectTimeoutMs" -> config.connectTimeoutMs = readInt(reader);
@@ -387,6 +451,9 @@ public final class VelocityConfig {
         json.addProperty("downMbps", downMbps);
         json.addProperty("congestion", congestion);
         json.addProperty("disableBrutal", disableBrutal);
+        json.addProperty("compressionAlgorithm", compressionAlgorithm);
+        json.addProperty("compressionPreset", compressionPreset);
+        json.addProperty("compressionMinBytes", compressionMinBytes);
         json.addProperty("disableVanillaTcp", disableVanillaTcp);
         json.addProperty("serverToken", serverToken);
         json.addProperty("connectTimeoutMs", connectTimeoutMs);
@@ -533,6 +600,8 @@ public final class VelocityConfig {
     @Override
     public String toString() {
         return "VelocityConfig{enabled=" + enabled + ", congestion='" + congestion
+                + "', compression='" + compressionAlgorithm + "/" + compressionPreset
+                + "/" + compressionMinBytes
                 + "', serverTokenSet=" + (serverToken != null && !serverToken.isEmpty())
                 + ", proxyProtocolV2=" + proxyProtocolV2
                 + ", proxyProtocolV2Output=" + proxyProtocolV2Output + '}';
@@ -550,20 +619,24 @@ public final class VelocityConfig {
                 && upMbps == that.upMbps
                 && downMbps == that.downMbps
                 && disableBrutal == that.disableBrutal
+                && compressionMinBytes == that.compressionMinBytes
                 && disableVanillaTcp == that.disableVanillaTcp
                 && connectTimeoutMs == that.connectTimeoutMs
                 && maxConnections == that.maxConnections
                 && proxyProtocolV2 == that.proxyProtocolV2
                 && proxyProtocolV2Output == that.proxyProtocolV2Output
                 && Objects.equals(congestion, that.congestion)
+                && Objects.equals(compressionAlgorithm, that.compressionAlgorithm)
+                && Objects.equals(compressionPreset, that.compressionPreset)
                 && Objects.equals(serverToken, that.serverToken)
                 && Objects.equals(proxyProtocolTrustedSources, that.proxyProtocolTrustedSources);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(enabled, upMbps, downMbps, congestion, disableBrutal, disableVanillaTcp,
-                serverToken, connectTimeoutMs, maxConnections, proxyProtocolV2,
+        return Objects.hash(enabled, upMbps, downMbps, congestion, disableBrutal,
+                compressionAlgorithm, compressionPreset, compressionMinBytes,
+                disableVanillaTcp, serverToken, connectTimeoutMs, maxConnections, proxyProtocolV2,
                 proxyProtocolTrustedSources, proxyProtocolV2Output);
     }
 }

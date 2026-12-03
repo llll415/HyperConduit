@@ -12,6 +12,7 @@ import (
 	"github.com/apernet/hysteria/core/v2/errors"
 	"github.com/apernet/hysteria/core/v2/internal/congestion"
 	"github.com/apernet/hysteria/core/v2/internal/pmtud"
+	"github.com/apernet/hysteria/core/v2/internal/protocol"
 	"github.com/apernet/hysteria/core/v2/internal/utils"
 	"github.com/apernet/hysteria/core/v2/observe"
 	"github.com/apernet/quic-go"
@@ -38,13 +39,37 @@ type Config struct {
 	Authenticator         Authenticator
 	EventLogger           EventLogger
 	TrafficLogger         TrafficLogger
+	// CompressionAlgorithm and CompressionPreset are advertised in the
+	// authenticated auth response so the client can enable the matching
+	// per-stream layer. Empty means the legacy stream without any header.
+	CompressionAlgorithm string
+	CompressionPreset    string
+	// CompressionMinBytes is the host block threshold applied to both
+	// directions. CompressionMinBytesSet distinguishes an explicit zero ("do
+	// not skip by size") from an unset field, which defaults to
+	// protocol.DefaultCompressionMinBytes.
+	CompressionMinBytes    int
+	CompressionMinBytesSet bool
+	// StreamWrapper optionally wraps each TCP proxy stream after the TCP
+	// request has been read and before the backend is dialed and before the
+	// TCP response is written. Returning (nil, nil) leaves the stream
+	// unchanged. A non-nil error rejects the stream: the server then writes a
+	// fixed failure response and never touches the backend. Implementations
+	// must be safe for concurrent streams.
+	StreamWrapper func(ctx context.Context, stream io.ReadWriteCloser, info observe.StreamContext) (io.ReadWriteCloser, error)
 	// HyperConduit: optional transport admission and TCP request bounds.
 	MaxConnections int
 	RequestTimeout time.Duration
 	// CapabilityResponse is served verbatim at GET https://hyperconduit/capability
-	// before authentication. It must be a bounded, fixed JSON document; the server
-	// never adds credentials or identity to it. Nil or empty means undeclared.
+	// before authentication when the request opts in with the capability header.
+	// It may include the additive compression fields. It must be a bounded,
+	// fixed JSON document; the server never adds credentials or identity to it.
+	// Nil or empty means undeclared.
 	CapabilityResponse []byte
+	// CapabilityResponseLegacy is served to requests without the capability
+	// opt-in header. It must keep the original five-field schema so older strict
+	// readers can parse it. If empty, CapabilityResponse is used as a fallback.
+	CapabilityResponseLegacy []byte
 	// ConnectionObserver is called synchronously at authenticated connect and
 	// disconnect. Implementations must be thread-safe, brief and non-blocking.
 	ConnectionObserver func(connection *observe.Connection, online bool)
@@ -127,7 +152,121 @@ func (c *Config) fill() error {
 			Reason: "must be at most 1024 bytes",
 		}
 	}
+	if len(c.CapabilityResponseLegacy) > maxCapabilityResponseBytes {
+		return errors.ConfigError{
+			Field:  "CapabilityResponseLegacy",
+			Reason: "must be at most 1024 bytes",
+		}
+	}
+	switch c.CompressionAlgorithm {
+	case "", "none", "zstd", "lz4", "s2", "lzma2", "brotli", "kanzi":
+	default:
+		return errors.ConfigError{Field: "CompressionAlgorithm", Reason: "must be none, zstd, lz4, s2, lzma2, brotli or kanzi"}
+	}
+	switch c.CompressionPreset {
+	case "", "fast", "balanced", "better", "best",
+		"hc1", "hc2", "hc3", "hc4", "hc5", "hc6", "hc7", "hc8", "hc9",
+		"q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "q11",
+		"l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9":
+	default:
+		return errors.ConfigError{Field: "CompressionPreset", Reason: "invalid preset for the selected algorithm"}
+	}
+	if c.CompressionAlgorithm == "zstd" {
+		if c.CompressionPreset == "" {
+			// Match the sidecar/config default so a directly constructed
+			// server config never advertises zstd without a preset it can
+			// enforce.
+			c.CompressionPreset = "balanced"
+		}
+		switch c.CompressionPreset {
+		case "fast", "balanced", "better", "best":
+		default:
+			return errors.ConfigError{Field: "CompressionPreset", Reason: "must be fast, balanced, better or best for zstd"}
+		}
+	}
+	if c.CompressionAlgorithm == "lz4" {
+		if c.CompressionPreset == "" {
+			c.CompressionPreset = "fast"
+		}
+		if c.CompressionPreset != "fast" && !isLz4HC(c.CompressionPreset) {
+			return errors.ConfigError{Field: "CompressionPreset", Reason: "must be fast or hc1..hc9 for lz4"}
+		}
+	}
+	if c.CompressionAlgorithm == "s2" {
+		if c.CompressionPreset == "" {
+			c.CompressionPreset = "fast"
+		}
+		if c.CompressionPreset != "fast" && c.CompressionPreset != "better" && c.CompressionPreset != "best" {
+			return errors.ConfigError{Field: "CompressionPreset", Reason: "must be fast, better or best for s2"}
+		}
+	}
+	if c.CompressionAlgorithm == "lzma2" {
+		if c.CompressionPreset == "" {
+			c.CompressionPreset = "fast"
+		}
+		if c.CompressionPreset != "fast" && c.CompressionPreset != "better" {
+			return errors.ConfigError{Field: "CompressionPreset", Reason: "must be fast or better for lzma2"}
+		}
+	}
+	if c.CompressionAlgorithm == "brotli" {
+		if c.CompressionPreset == "" {
+			c.CompressionPreset = "q5"
+		}
+		if !isBrotliQuality(c.CompressionPreset) {
+			return errors.ConfigError{Field: "CompressionPreset", Reason: "must be q0..q11 for brotli"}
+		}
+	}
+	if c.CompressionAlgorithm == "kanzi" {
+		if c.CompressionPreset == "" {
+			c.CompressionPreset = "l3"
+		}
+		if !isKanziLevel(c.CompressionPreset) {
+			return errors.ConfigError{Field: "CompressionPreset", Reason: "must be l0..l9 for kanzi"}
+		}
+	}
+	if c.CompressionAlgorithm != "zstd" && c.CompressionAlgorithm != "lz4" &&
+		c.CompressionAlgorithm != "s2" && c.CompressionAlgorithm != "lzma2" &&
+		c.CompressionAlgorithm != "brotli" && c.CompressionAlgorithm != "kanzi" {
+		c.CompressionPreset = ""
+	}
+	if !c.CompressionMinBytesSet {
+		c.CompressionMinBytes = protocol.DefaultCompressionMinBytes
+		c.CompressionMinBytesSet = true
+	}
+	if c.CompressionMinBytes < 0 || c.CompressionMinBytes > protocol.MaxCompressionMinBytes {
+		return errors.ConfigError{
+			Field:  "CompressionMinBytes",
+			Reason: "must be between 0 and 65536",
+		}
+	}
 	return nil
+}
+
+func isBrotliQuality(preset string) bool {
+	switch preset {
+	case "q0", "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "q11":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLz4HC(preset string) bool {
+	switch preset {
+	case "hc1", "hc2", "hc3", "hc4", "hc5", "hc6", "hc7", "hc8", "hc9":
+		return true
+	default:
+		return false
+	}
+}
+
+func isKanziLevel(preset string) bool {
+	switch preset {
+	case "l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9":
+		return true
+	default:
+		return false
+	}
 }
 
 // TLSConfig contains the TLS configuration fields that we want to expose to the user.

@@ -80,9 +80,13 @@ public final class ProbeProcess implements AutoCloseable {
      * One probe result. {@code capability} is non-null only for a valid compatible declaration;
      * unknown, undeclared, incompatible and timeout results carry no policy at all.
      */
-    public record Details(String state, Declaration capability) {
+    public record Details(String state, Declaration capability, CompressionDetails compression) {
+        public Details(String state, Declaration capability) {
+            this(state, capability, null);
+        }
+
         public static Details state(String state) {
-            return new Details(state, null);
+            return new Details(state, null, null);
         }
 
         public boolean declared() {
@@ -90,9 +94,18 @@ public final class ProbeProcess implements AutoCloseable {
         }
     }
 
-    /** Public capability object; it contains no credentials or token material. */
+    /**
+     * Public capability object; it contains no credentials or token material. The two
+     * compression fields are optional additions to the original five fields.
+     */
     public record Declaration(int protocol, boolean enabled, boolean tcpAllowed,
-                              boolean disableBrutal, boolean tokenRequired) {
+                              boolean disableBrutal, boolean tokenRequired,
+                              String compressionAlgorithm, String compressionPreset) {
+        public Declaration(int protocol, boolean enabled, boolean tcpAllowed,
+                           boolean disableBrutal, boolean tokenRequired) {
+            this(protocol, enabled, tcpAllowed, disableBrutal, tokenRequired, null, null);
+        }
+
         public boolean compatible() {
             return protocol == CAPABILITY_PROTOCOL;
         }
@@ -609,7 +622,9 @@ public final class ProbeProcess implements AutoCloseable {
                         fail("protocol_capability");
                         return;
                     }
-                    complete(id, new Details(state, capability));
+                    CompressionDetails compression = CompressionDetails.of(
+                            capability.compressionAlgorithm(), capability.compressionPreset());
+                    complete(id, new Details(state, capability, compression));
                 } else {
                     if (capability != null) {
                         fail("protocol_capability");
@@ -650,18 +665,23 @@ public final class ProbeProcess implements AutoCloseable {
         return reader.nextString();
     }
 
-    /** Strictly reads the exact five-field capability object; no token or unknown fields. */
+    /**
+     * Strictly reads the capability object: the original five fields plus an optional
+     * compression pair. No token or unknown fields.
+     */
     private static Declaration readCapability(JsonReader reader) throws IOException {
         if (reader.peek() != JsonToken.BEGIN_OBJECT) {
             throw new IOException("Capability must be an object");
         }
         reader.beginObject();
-        Set<String> seen = new HashSet<>(5);
+        Set<String> seen = new HashSet<>(7);
         Integer protocol = null;
         Boolean enabled = null;
         Boolean tcpAllowed = null;
         Boolean disableBrutal = null;
         Boolean tokenRequired = null;
+        String compressionAlgorithm = null;
+        String compressionPreset = null;
         while (reader.hasNext()) {
             String name = reader.nextName();
             if (!seen.add(name)) throw new IOException("Duplicate capability field");
@@ -688,6 +708,18 @@ public final class ProbeProcess implements AutoCloseable {
                     if (reader.peek() != JsonToken.BOOLEAN) throw new IOException("Invalid capability tokenRequired");
                     tokenRequired = reader.nextBoolean();
                 }
+                case "compressionAlgorithm" -> {
+                    if (reader.peek() != JsonToken.STRING) {
+                        throw new IOException("Invalid capability compressionAlgorithm");
+                    }
+                    compressionAlgorithm = reader.nextString();
+                }
+                case "compressionPreset" -> {
+                    if (reader.peek() != JsonToken.STRING) {
+                        throw new IOException("Invalid capability compressionPreset");
+                    }
+                    compressionPreset = reader.nextString();
+                }
                 default -> throw new IOException("Unknown capability field");
             }
         }
@@ -695,11 +727,30 @@ public final class ProbeProcess implements AutoCloseable {
         if (protocol == null || protocol != CAPABILITY_PROTOCOL) {
             throw new IOException("Unsupported capability protocol");
         }
-        if (seen.size() != 5 || enabled == null || tcpAllowed == null
-                || disableBrutal == null || tokenRequired == null) {
+        if (enabled == null || tcpAllowed == null || disableBrutal == null || tokenRequired == null) {
             throw new IOException("Missing capability field");
         }
-        return new Declaration(protocol, enabled, tcpAllowed, disableBrutal, tokenRequired);
+        boolean hasAlgorithm = compressionAlgorithm != null;
+        boolean hasPreset = compressionPreset != null;
+        int expected = 5 + (hasAlgorithm ? 1 : 0) + (hasPreset ? 1 : 0);
+        if (seen.size() != expected) throw new IOException("Missing capability field");
+        if (hasAlgorithm) {
+            if ("none".equals(compressionAlgorithm)) {
+                if (hasPreset) throw new IOException("Invalid capability compression pair");
+            } else if (CompressionDetails.isAlgorithm(compressionAlgorithm)) {
+                if (!hasPreset
+                        || !CompressionDetails.isPresetFor(
+                                compressionAlgorithm, compressionPreset)) {
+                    throw new IOException("Invalid capability compression pair");
+                }
+            } else {
+                throw new IOException("Invalid capability compressionAlgorithm");
+            }
+        } else if (hasPreset) {
+            throw new IOException("Invalid capability compression pair");
+        }
+        return new Declaration(protocol, enabled, tcpAllowed, disableBrutal, tokenRequired,
+                compressionAlgorithm, compressionPreset);
     }
 
     private void watchExit() {

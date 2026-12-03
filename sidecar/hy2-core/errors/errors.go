@@ -42,6 +42,24 @@ func (a AuthError) Error() string {
 	return "authentication error, HTTP status code: " + strconv.Itoa(a.StatusCode)
 }
 
+// CompressionRequiredError is returned when the host requires the optional
+// per-stream compression layer but this client did not declare support, for
+// example an older build. It is distinct from an authentication failure.
+type CompressionRequiredError struct{}
+
+func (CompressionRequiredError) Error() string {
+	return "server requires compression support"
+}
+
+// CompressionProtocolError is returned when the host's authenticated
+// compression decision is malformed or out of the supported range. It is
+// distinct from an authentication failure and never triggers a downgrade.
+type CompressionProtocolError struct{}
+
+func (CompressionProtocolError) Error() string {
+	return "invalid compression negotiation"
+}
+
 // DialError is returned when the server rejects the client's dial request.
 // This applies to TCP proxy streams.
 type DialError struct {

@@ -10,6 +10,7 @@ import (
 
 	coreerrors "github.com/apernet/hysteria/core/v2/errors"
 	"github.com/apernet/quic-go"
+	"github.com/llll415/HyperConduit/sidecar/internal/compress"
 	"github.com/llll415/HyperConduit/sidecar/internal/trust"
 )
 
@@ -29,6 +30,13 @@ const (
 	CodeLimit          ErrorCode = "limit"
 	CodeTarget         ErrorCode = "target"
 	CodeTransport      ErrorCode = "transport"
+	// CodeCompressionUnsupported covers a compression decision this build
+	// cannot honor and per-stream compression framing failures. It is never
+	// used for a silent downgrade: the stream or the connection fails instead.
+	CodeCompressionUnsupported ErrorCode = "compression_unsupported"
+	// CodeCompressionUpgradeRequired means the host requires compression but
+	// the client did not declare support, for example an older build.
+	CodeCompressionUpgradeRequired ErrorCode = "compression_upgrade_required"
 )
 
 // Error is a classified tunnel error.
@@ -85,6 +93,10 @@ func (c ErrorCode) description() string {
 		return "connection limit reached"
 	case CodeTarget:
 		return "target unavailable"
+	case CodeCompressionUnsupported:
+		return "compression not supported"
+	case CodeCompressionUpgradeRequired:
+		return "compression upgrade required"
 	case CodeTransport:
 		return "transport failure"
 	default:
@@ -111,6 +123,18 @@ func classifyError(op string, err error) error {
 // classification: cancellation, then certificate verification, then timeout,
 // then the core error types, then the QUIC stream limit, and finally transport.
 func classifyCode(err error) ErrorCode {
+	var compressionRequired coreerrors.CompressionRequiredError
+	if errors.As(err, &compressionRequired) {
+		return CodeCompressionUpgradeRequired
+	}
+	var compressionProtocol coreerrors.CompressionProtocolError
+	if errors.As(err, &compressionProtocol) {
+		return CodeCompressionUnsupported
+	}
+	var compressionErr *compress.Error
+	if errors.As(err, &compressionErr) {
+		return CodeCompressionUnsupported
+	}
 	var changed *trust.ChangedError
 	if errors.As(err, &changed) {
 		return CodeIdentity

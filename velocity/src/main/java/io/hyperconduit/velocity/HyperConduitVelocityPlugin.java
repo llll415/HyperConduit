@@ -13,6 +13,7 @@ import com.velocitypowered.api.plugin.Dependency;
 import com.velocitypowered.api.plugin.Plugin;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
 import com.velocitypowered.api.proxy.ProxyServer;
+import io.hyperconduit.sidecar.CompressionDetails;
 import io.hyperconduit.velocity.command.HyperConduitCommand;
 import io.hyperconduit.velocity.command.TunnelConfigValues;
 import io.hyperconduit.velocity.config.VelocityConfig;
@@ -193,6 +194,10 @@ public final class HyperConduitVelocityPlugin {
             if (config.proxyProtocolV2Output) {
                 logger.info(PREFIX + "已配置 Proxy Protocol v2 输出；"
                         + "请确认 velocity.toml 的 haproxy-protocol = true。");
+            }
+            if (!CompressionDetails.NONE.equals(config.compressionAlgorithm)) {
+                logger.info(PREFIX + "已配置隧道压缩：" + config.compressionAlgorithm + "/"
+                        + config.compressionPreset + "，重启隧道程序后生效。");
             }
         } catch (RuntimeException failure) {
             logger.warn(PREFIX + "配置文件无效：" + TunnelConfigValues.explain(failure));

@@ -89,6 +89,55 @@ class StatusLinesTest {
         assertFalse(lines.stream().anyMatch(line -> line.contains("0.00 Mbps")));
     }
 
+    @Test
+    void showsNegotiatedCompressionRatioRttP95AndCodecP95InHostDirection() throws Exception {
+        VelocityConfig running = running();
+        running.compressionAlgorithm = "zstd";
+        running.compressionPreset = "fast";
+        TelemetrySnapshot.Connection metrics = new TelemetrySnapshot.Connection(
+                7L, "bbr", 0L, 38_000_000L, 10_000, 20_000, true,
+                1_000_000d, 2_000_000d,
+                new TelemetrySnapshot.Connection.Compression("zstd", "fast", 1,
+                        1_000, 1_500, 1_000, 876, 420_000L, 80_000L, 120L, 90L),
+                120_000_000L);
+        TelemetrySnapshot snapshot = snapshot(
+                Map.of(7L, metrics),
+                List.of(new TelemetrySnapshot.Bridge(7L, 0L,
+                        address("127.0.0.1", 40001), address("203.0.113.5", 5555))));
+
+        List<String> lines = StatusLines.build(running, true, snapshot,
+                List.of(player(ALICE, "Alice", "127.0.0.1", 40001)));
+
+        assertTrue(lines.get(0).contains("Zstd（快速）"));
+        assertTrue(lines.stream().anyMatch(line -> line.contains("本地发送 BBR")));
+        assertTrue(lines.stream().anyMatch(line -> line.contains("P95 120 ms")));
+        // Velocity runs the host side: uplink is what the sidecar received.
+        assertTrue(lines.stream().anyMatch(line -> line.contains("压缩率：上行 87.6% | 下行 150.0%")));
+        assertTrue(lines.stream().anyMatch(line ->
+                line.contains("编解码 P95：本端压缩 0.42 ms | 本端解压 0.08 ms")));
+    }
+
+    @Test
+    void disabledCompressionOmitsRatioAndCodecLines() throws Exception {
+        VelocityConfig running = running();
+        TelemetrySnapshot.Connection metrics = new TelemetrySnapshot.Connection(
+                7L, "bbr", 0L, 0L, 0, 0, false, 0d, 0d,
+                new TelemetrySnapshot.Connection.Compression("none", null, 1,
+                        1_000, 1_000, 1_000, 1_000, 420_000L, 80_000L, 120L, 90L),
+                0L);
+        TelemetrySnapshot snapshot = snapshot(
+                Map.of(7L, metrics),
+                List.of(new TelemetrySnapshot.Bridge(7L, 0L,
+                        address("127.0.0.1", 40001), address("203.0.113.5", 5555))));
+
+        List<String> lines = StatusLines.build(running, true, snapshot,
+                List.of(player(ALICE, "Alice", "127.0.0.1", 40001)));
+
+        assertTrue(lines.get(0).contains("隧道压缩：关闭"));
+        assertFalse(lines.stream().anyMatch(line -> line.contains("压缩率：")));
+        assertFalse(lines.stream().anyMatch(line -> line.contains("编解码 P95：")));
+    }
+
     private static VelocityConfig running() {
         VelocityConfig config = new VelocityConfig();
         config.enabled = true;
